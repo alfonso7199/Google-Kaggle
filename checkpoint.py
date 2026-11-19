@@ -16,6 +16,7 @@ auditors), so no extra dependencies are needed in the serve container.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import auditor
@@ -118,17 +119,47 @@ async def mark_start(session: taskbridge.Session) -> None:
     await session.log(f"checkpoint: could not create start marker: {exc}")
 
 
+_PATH_RE = re.compile(r"(?<![\w.~/-])(/[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)/?")
+_SYSTEM_ROOTS = (
+    "/tmp", "/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/sbin", "/lib",
+    "/lib64", "/opt", "/var", "/run", "/boot", "/root", "/home", "/srv", "/mnt",
+)
+MAX_ROOTS = 8
+
+
+def output_roots(instruction: str, workdir: str) -> list[str]:
+  """Directories to guard: the workdir plus those of absolute paths the task
+  instruction names (deliverables may live outside the workdir, e.g. an
+  `/app/output/` folder). Generic: no task ids, only what the instruction says.
+  """
+  candidates = [workdir.rstrip("/") or "/"]
+  for match in _PATH_RE.finditer(instruction):
+    path = match.group(1).rstrip(".,;:")
+    last = path.rsplit("/", 1)[-1]
+    if "." in last.strip("."):  # looks like a file: guard its folder
+      path = path.rsplit("/", 1)[0] or "/"
+    candidates.append(path)
+  roots: list[str] = []
+  for path in sorted(set(candidates), key=lambda p: (p.count("/"), p)):
+    if path in ("", "/") or any(
+        path == s or path.startswith(s + "/") for s in _SYSTEM_ROOTS
+    ):
+      continue
+    if any(path == r or path.startswith(r + "/") for r in roots):
+      continue  # already covered by an ancestor
+    roots.append(path)
+  return roots[:MAX_ROOTS]
+
+
 async def snapshot(
     session: taskbridge.Session, name: str
 ) -> dict[str, Any] | None:
-  """Snapshots agent-produced files under workdir (and /app/output if present)."""
+  """Snapshots agent-produced files under the workdir and output roots."""
   if session.workdir.rstrip("/") in ("", "/tmp"):
     # Workdir "/" would walk (and on restore prune) the whole filesystem.
     await session.log("checkpoint: workdir is '/', repair guard disabled")
     return None
-  roots = [session.workdir]
-  if session.workdir.rstrip("/") != "/app" and "/app/output" not in roots:
-    roots.append("/app/output")
+  roots = output_roots(session.instruction or "", session.workdir)
   snap_dir = f"{SNAP_ROOT}/{name}"
   cmd = tools._inline_py_command(  # pylint: disable=protected-access
       SNAPSHOT_SCRIPT, [json.dumps(roots), MARKER, snap_dir]

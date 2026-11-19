@@ -27,6 +27,124 @@ DEFAULT_IMAGE_MAX_DIM = int(os.environ.get("IMAGE_MAX_DIM", "1600"))
 MAX_PDF_PAGES_PER_CALL = 3
 
 
+# Gemini (and some OpenAI-compatible backends behind LiteLLM) accept only an
+# OpenAPI-style subset of JSON Schema for function parameters; one unsupported
+# keyword ($ref, anyOf, const, additionalProperties, ...) in one MCP tool makes
+# every model call fail. Claude accepts full JSON Schema, so it keeps the
+# original schemas (lossless); every other model gets a sanitized copy where
+# whatever is dropped is moved into the description text.
+SANITIZE_SCHEMAS = os.environ.get(
+    "SANITIZE_TOOL_SCHEMAS",
+    "0" if "claude" in os.environ.get("MODEL_NAME", "").lower() else "1",
+) == "1"
+_SCHEMA_KEEP = {
+    "type", "description", "enum", "properties", "required", "items",
+    "nullable", "minimum", "maximum", "minItems", "maxItems", "minLength",
+    "maxLength", "format",
+}
+_SCHEMA_TYPES = {"string", "number", "integer", "boolean", "array", "object"}
+_SCHEMA_FORMATS = {"date-time", "enum", "int32", "int64", "float", "double"}
+
+
+def sanitize_schema(
+    schema: Any, defs: dict[str, Any] | None = None, depth: int = 0
+) -> dict[str, Any]:
+  """Reduces a JSON Schema to the portable subset (see SANITIZE_SCHEMAS)."""
+  if not isinstance(schema, dict) or depth > 12:
+    return {"type": "string"}
+  if defs is None:
+    defs = {**schema.get("definitions", {}), **schema.get("$defs", {})}
+  notes: list[str] = []
+  ref = schema.get("$ref")
+  if isinstance(ref, str):
+    target = defs.get(ref.rsplit("/", 1)[-1])
+    merged = {**(target or {}), **{k: v for k, v in schema.items() if k != "$ref"}}
+    return sanitize_schema(merged, defs, depth + 1)
+  for key in ("anyOf", "oneOf"):
+    options = schema.get(key)
+    if isinstance(options, list) and options:
+      non_null = [o for o in options if not (isinstance(o, dict) and o.get("type") == "null")]
+      chosen = non_null[0] if non_null else {"type": "string"}
+      base = {k: v for k, v in schema.items() if k != key}
+      out = sanitize_schema({**chosen, **base}, defs, depth + 1)
+      if len(non_null) > 1:
+        alts = ", ".join(
+            json.dumps(o, separators=(",", ":"))[:120] for o in non_null[1:4]
+        )
+        out["description"] = (out.get("description", "") + f" (also accepts: {alts})").strip()
+      if len(non_null) < len(options):
+        out["nullable"] = True
+      return out
+  all_of = schema.get("allOf")
+  if isinstance(all_of, list) and all_of:
+    merged: dict[str, Any] = {k: v for k, v in schema.items() if k != "allOf"}
+    for part in all_of:
+      part = sanitize_schema(part, defs, depth + 1)
+      merged.setdefault("properties", {}).update(part.get("properties", {}))
+      merged["required"] = sorted(set(merged.get("required", [])) | set(part.get("required", [])))
+      for k, v in part.items():
+        if k not in ("properties", "required"):
+          merged.setdefault(k, v)
+    return sanitize_schema(merged, defs, depth + 1)
+
+  out: dict[str, Any] = {}
+  typ = schema.get("type")
+  if isinstance(typ, list):
+    if "null" in typ:
+      out["nullable"] = True
+    typ = next((t for t in typ if t != "null"), "string")
+  if "const" in schema:
+    schema = {**schema, "enum": [schema["const"]]}
+  if typ not in _SCHEMA_TYPES:
+    typ = (
+        "object" if "properties" in schema
+        else "array" if "items" in schema
+        else "string"
+    )
+  out["type"] = typ
+  for key, value in schema.items():
+    if key in ("type", "properties", "items", "required", "enum", "format"):
+      continue
+    if key in _SCHEMA_KEEP:
+      out[key] = value
+    elif key not in ("$schema", "$defs", "definitions", "title", "const", "$id",
+                     "$comment", "examples", "additionalProperties",
+                     "readOnly", "writeOnly", "deprecated"):
+      notes.append(f"{key}={json.dumps(value, separators=(',', ':'))[:80]}")
+  enum = schema.get("enum")
+  if isinstance(enum, list) and enum:
+    if typ == "string" and all(isinstance(e, str) for e in enum):
+      out["enum"] = enum
+    else:
+      notes.append("allowed values: " + ", ".join(json.dumps(e) for e in enum[:20]))
+  fmt = schema.get("format")
+  if isinstance(fmt, str):
+    if fmt in _SCHEMA_FORMATS:
+      out["format"] = fmt
+    else:
+      notes.append(f"format={fmt}")
+  if typ == "object":
+    props = schema.get("properties")
+    out["properties"] = {
+        str(k): sanitize_schema(v, defs, depth + 1)
+        for k, v in (props.items() if isinstance(props, dict) else [])
+    }
+    req = schema.get("required")
+    if isinstance(req, list):
+      req = [r for r in req if r in out["properties"]]
+      if req:
+        out["required"] = req
+  elif typ == "array":
+    out["items"] = sanitize_schema(schema.get("items") or {"type": "string"}, defs, depth + 1)
+  if notes:
+    out["description"] = (
+        (out.get("description") or "") + " [" + "; ".join(notes) + "]"
+    ).strip()
+  if isinstance(out.get("description"), str):
+    out["description"] = out["description"][:1024]
+  return out
+
+
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
   if len(text) <= limit:
     return text
@@ -277,6 +395,18 @@ def _inline_py_command(script: str, args: list[str]) -> str:
   )
 
 
+def _tool_parameters(schema: Any) -> dict[str, Any]:
+  """Function-call parameters for one MCP tool's inputSchema."""
+  if SANITIZE_SCHEMAS:
+    params = sanitize_schema(schema or {"type": "object"})
+    if params.get("type") != "object":  # MCP inputSchema is always an object
+      params = {"type": "object", "properties": {}}
+    return params
+  return {
+      k: v for k, v in (schema or {}).items() if k != "$schema"
+  } or {"type": "object", "properties": {}}
+
+
 class MCPServer(taskbridge.MCPClient):
   """Client wrapper for a task MCP server."""
 
@@ -353,14 +483,7 @@ class ToolRegistry:
             "function": {
                 "name": name,
                 "description": (t.get("description") or t["name"])[:1024],
-                "parameters": (
-                    {
-                        k: v
-                        for k, v in (t.get("inputSchema") or {}).items()
-                        if k != "$schema"
-                    }
-                    or {"type": "object", "properties": {}}
-                ),
+                "parameters": _tool_parameters(t.get("inputSchema")),
             },
         }
         for name, (_, t) in self.mcp.items()

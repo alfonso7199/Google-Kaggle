@@ -552,6 +552,7 @@ async def solve(session: taskbridge.Session) -> str:
         else 0
     )
     summary_before = worker_summary
+    mcp_calls_before = len(registry.mcp_action_log)
     worker.phase_name = f"phase4-repair-{round_idx}"
     worker_summary = await worker.continue_with(
         prompts.REPAIR_PROMPT.format(verifier_report=report),
@@ -565,7 +566,15 @@ async def solve(session: taskbridge.Session) -> str:
           f"Repair round {round_idx} deterministic defect score:"
           f" {score_before} -> {score_after}"
       )
-      if score_after > score_before and await checkpoint.restore(
+      repair_used_mcp = len(registry.mcp_action_log) > mcp_calls_before
+      if score_after > score_before and repair_used_mcp:
+        # App actions cannot be undone; restoring files under a live app
+        # would leave its state inconsistent, so keep the repaired state.
+        await session.log(
+            f"Repair round {round_idx} worsened the defect score but also"
+            " acted on MCP apps; not rolling back."
+        )
+      elif score_after > score_before and await checkpoint.restore(
           session, snap
       ):
         rollbacks += 1

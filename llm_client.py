@@ -55,6 +55,16 @@ VERIFY_EFFORT = _clamp_effort(
     os.environ.get("REASONING_EFFORT")
     or os.environ.get("VERIFY_EFFORT", _DEFAULT_PHASE_EFFORT)
 )
+# LiteLLM sometimes wraps request-validation errors from the upstream provider
+# as HTTP 500 (e.g. "litellm.APIConnectionError: Invalid reasoning effort: max").
+# Such 500s get one pass through _remedy(); if nothing applies, they are still
+# retried like any other 5xx.
+PROXY_BAD_REQUEST = re.compile(
+    r"BadRequestError|invalid[ _]?(argument|request|reasoning|value|parameter)"
+    r"|reasoning[._ ]effort|not supported|unsupported|context[ _]?(window|length)"
+    r"|maximum context|max_completion_tokens|image_url",
+    re.I,
+)
 # When an endpoint rejects an effort value, try the next lower one.
 EFFORT_FALLBACK = {"max": "high", "xhigh": "high", "high": "medium"}
 RESPONSES_MODELS = ("gpt-6",)
@@ -636,8 +646,7 @@ class LLMRunner:
         return reply, (measured or self.estimate_tokens(messages))
       except openai.APIStatusError as exc:
         if exc.status_code == 400 or (
-            exc.status_code == 500
-            and re.search(r"reasoning[._ ]effort", str(exc), re.I)
+            exc.status_code == 500 and PROXY_BAD_REQUEST.search(str(exc))
         ):
           fixed, cur_prompt = await self._remedy(
               str(exc), messages, cur_prompt, compact_cb
