@@ -30,17 +30,30 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
 _DEFAULT_PHASE_EFFORT = "high"
+_SUPPORTS_MAX = any(m in MODEL.lower() for m in MAX_EFFORT_MODELS)
+
+
+def _clamp_effort(level: str) -> str:
+  """Clamps `max`/`xhigh` to `high` for models that reject `max` (e.g. Gemini 3, gpt-oss)."""
+  lv = (level or "").strip().lower()
+  if lv in ("max", "xhigh") and not _SUPPORTS_MAX:
+    return "high"
+  return lv
+
+
 # Per-phase effort (Pareto cost control). Explicit REASONING_EFFORT overrides all.
 # Recon gets the deep budget (one-off, sets the contract); the long worker loop
 # and the verifier run at `high` unless overridden.
-RECON_EFFORT = os.environ.get("REASONING_EFFORT") or os.environ.get(
-    "RECON_EFFORT", EFFORT
+RECON_EFFORT = _clamp_effort(
+    os.environ.get("REASONING_EFFORT") or os.environ.get("RECON_EFFORT", EFFORT)
 )
-WORKER_EFFORT = os.environ.get("REASONING_EFFORT") or os.environ.get(
-    "WORKER_EFFORT", _DEFAULT_PHASE_EFFORT
+WORKER_EFFORT = _clamp_effort(
+    os.environ.get("REASONING_EFFORT")
+    or os.environ.get("WORKER_EFFORT", _DEFAULT_PHASE_EFFORT)
 )
-VERIFY_EFFORT = os.environ.get("REASONING_EFFORT") or os.environ.get(
-    "VERIFY_EFFORT", _DEFAULT_PHASE_EFFORT
+VERIFY_EFFORT = _clamp_effort(
+    os.environ.get("REASONING_EFFORT")
+    or os.environ.get("VERIFY_EFFORT", _DEFAULT_PHASE_EFFORT)
 )
 # When an endpoint rejects an effort value, try the next lower one.
 EFFORT_FALLBACK = {"max": "high", "xhigh": "high", "high": "medium"}
@@ -622,7 +635,10 @@ class LLMRunner:
         measured = await self.record_usage(reply)
         return reply, (measured or self.estimate_tokens(messages))
       except openai.APIStatusError as exc:
-        if exc.status_code == 400:
+        if exc.status_code == 400 or (
+            exc.status_code == 500
+            and re.search(r"reasoning[._ ]effort", str(exc), re.I)
+        ):
           fixed, cur_prompt = await self._remedy(
               str(exc), messages, cur_prompt, compact_cb
           )
@@ -697,7 +713,7 @@ class LLMRunner:
     ):
       self.token_limit = "max_tokens"
       return True, prompt_tokens
-    if self.effort and re.search(r"reasoning[._]effort", error):
+    if self.effort and re.search(r"reasoning[._ ]effort", error, re.I):
       rejected = self.effort.get("reasoning_effort")
       self.rejected_efforts.add(rejected)
       fallback = EFFORT_FALLBACK.get(rejected)
