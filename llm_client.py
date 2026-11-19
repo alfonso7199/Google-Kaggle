@@ -133,11 +133,21 @@ DELTA_FIELDS = {
 VISION_PROBE = os.environ.get("VISION_PROBE", "1") == "1"
 
 
-def probe_png(size: int = 64) -> str:
-  """Valid PNG, left half red / right half blue, built without PIL."""
+def probe_png(size: int = 96) -> str:
+  """Valid PNG with 3 vertical stripes: yellow | purple | green (built without PIL).
+
+  Avoids high-prior 2-colour pairs like red/blue that blind text-only models
+  occasionally guess by chance when forced to output two words.
+  """
   import base64, struct, zlib  # pylint: disable=import-outside-toplevel,multiple-imports
-  half = size // 2
-  row = b"\x00" + b"\xff\x00\x00" * half + b"\x00\x00\xff" * (size - half)
+  third = size // 3
+  rest = size - 2 * third
+  row = (
+      b"\x00"
+      + b"\xff\xff\x00" * third   # yellow
+      + b"\x80\x00\x80" * third   # purple
+      + b"\x00\xcc\x00" * rest    # green
+  )
 
   def chunk(tag: bytes, data: bytes) -> bytes:
     return (struct.pack(">I", len(data)) + tag + data
@@ -596,8 +606,9 @@ class LLMRunner:
       return True
     messages = [{"role": "user", "content": [
         {"type": "text", "text": (
-            "Name the two colours shown in this image, left then right."
-            " Answer with two words only.")},
+            "Name the three vertical stripe colours in this image from left to"
+            " right (three words only), or reply 'cannot see' if you cannot"
+            " see an image.")},
         {"type": "image_url",
          "image_url": {"url": f"data:image/png;base64,{probe_png()}"}},
     ]}]
@@ -636,7 +647,11 @@ class LLMRunner:
     if not text.strip():
       await self.session.log("vision probe inconclusive: empty reply")
       return True
-    sees = "red" in text and "blue" in text
+    sees = (
+        "yellow" in text
+        and ("purple" in text or "violet" in text or "magenta" in text)
+        and "green" in text
+    )
     await self.session.log(
         f"vision probe: {'model sees images' if sees else 'model is blind'}"
         f" (reply: {text.strip()[:60]!r})"
