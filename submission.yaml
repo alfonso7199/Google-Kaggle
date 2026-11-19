@@ -1,0 +1,13 @@
+name: pe-vericore
+model_api: google-cloud/claude-opus-5-5
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  HARNESS_MODE: "full"
+  MAX_OUTPUT_TOKENS: "32000"
+  COMPACT_AT_TOKENS: "145000"
+  MAX_VERIFY_ROUNDS: "2"
+  MAX_IMAGES_IN_CONTEXT: "3"
+  IMAGE_MAX_DIM: "1600"

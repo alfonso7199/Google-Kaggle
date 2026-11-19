@@ -1,0 +1,559 @@
+# Copyright 2026 PE-Vericore Contributors
+# Licensed under the Apache License, Version 2.0
+
+"""PE-Vericore v2: 4-Phase Multimodal Code-Gated Physical Engineering Harness.
+
+Configurable via environment variables in `submission.yaml` for clean ablations:
+- `HARNESS_MODE`: `full` (default) | `no-verify` | `no-recon` | `no-vision` | `direct`
+- `MAX_VERIFY_ROUNDS`: max adversarial verify+repair cycles (default 2)
+- `MAX_OUTPUT_TOKENS`, `COMPACT_AT_TOKENS`, `MAX_IMAGES_IN_CONTEXT`, `IMAGE_MAX_DIM`
+- `REASONING_EFFORT`: override reasoning effort (default `max` for Claude/GLM, `high` for Gemini)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any
+
+import llm_client
+import prompts
+import taskbridge
+import tools
+
+DIRECT_THRESHOLD_SEC = 900
+RECON_SHARE = 0.08
+VERIFY_RESERVE_SHARE = 0.22
+FINISH_MARGIN_SEC = 180
+MIN_PHASE_SEC = 150
+MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
+HARNESS_MODE = os.environ.get("HARNESS_MODE", "full").strip().lower()
+
+
+class PhaseLoop:
+  """Runs one tool-calling conversation phase with compaction & image injection."""
+
+  def __init__(
+      self,
+      session: taskbridge.Session,
+      runner: llm_client.LLMRunner,
+      registry: tools.ToolRegistry,
+      *,
+      phase_name: str,
+      system_prompt: str,
+      read_only: bool,
+      reserve_sec: float,
+      max_turns: int = 200,
+      update_final_message: bool = False,
+  ) -> None:
+    self.session = session
+    self.runner = runner
+    self.registry = registry
+    self.phase_name = phase_name
+    self.read_only = read_only
+    self.reserve_sec = reserve_sec
+    self.max_turns = max_turns
+    self.update_final_message = update_final_message
+    self.active_tools = registry.get_tools(read_only=read_only)
+    self.messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt}
+    ]
+    self.prompt_tokens = 0
+    self.last_text = ""
+    self.turns = 0
+
+  async def run(self, user_message: str) -> str:
+    self.messages.append({"role": "user", "content": user_message})
+    return await self._loop()
+
+  async def continue_with(
+      self, user_message: str, *, reserve_sec: float | None = None
+  ) -> str:
+    if reserve_sec is not None:
+      self.reserve_sec = reserve_sec
+    self.messages.append({"role": "user", "content": user_message})
+    return await self._loop()
+
+  async def _loop(self) -> str:
+    nudges, head = 0, ""
+    while self.turns < self.max_turns:
+      self.turns += 1
+      left = self.session.time_left()
+      if left is not None and left <= self.reserve_sec:
+        return await self._wrap_up(
+            f"Time budget for {self.phase_name} is reached."
+        )
+
+      try:
+        reply, self.prompt_tokens = await self.runner.complete(
+            self.messages,
+            self.active_tools,
+            tool_choice="auto",
+            reserve=self.reserve_sec,
+            prompt_tokens=self.prompt_tokens,
+            compact_cb=self.compact,
+            head=head,
+        )
+      except (llm_client.OutOfTime, llm_client.CutOff):
+        return await self._wrap_up(
+            f"Time limit reached during {self.phase_name}."
+        )
+
+      arguments = [
+          llm_client.parse_arguments(call) for call in reply.calls.values()
+      ]
+      if reply.text or reply.calls:
+        self.messages.append(reply.message())
+      text = llm_client.visible(head + reply.text)
+      if text:
+        self.last_text = text
+        if self.update_final_message:
+          self.session.final_message = text
+
+      if not reply.calls:
+        if llm_client.visible(reply.text) and reply.finish == "length":
+          nudges, head = 0, head + reply.text
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply was cut off at the {self.runner.max_output}-token"
+                  " output limit. Continue where it stopped, and put long"
+                  " content in files with write_file rather than in a reply."
+              ),
+          })
+          continue
+        if llm_client.visible(reply.text) or nudges >= 2:
+          return text or self.last_text
+        nudges += 1
+        self.messages.append({
+            "role": "user",
+            "content": (
+                f"Continue {self.phase_name}; when complete, reply with your"
+                " structured summary without calling a tool."
+            ),
+        })
+        continue
+
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        result = (
+            await self.registry.run_tool(
+                call["name"], args, read_only=self.read_only
+            )
+            if isinstance(args, dict)
+            else args
+        )
+        if reply.finish == "length" and isinstance(args, str):
+          result += (
+              f" Your reply hit the {self.runner.max_output}-token output"
+              " limit; write large files in parts."
+          )
+        self.messages.append({
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": result,
+        })
+
+      pending = self.registry.pop_pending_images()
+      if pending:
+        content_blocks: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    "Visual attachment(s) from your tool call(s) above —"
+                    " inspect carefully (use crop_box to zoom into fine"
+                    " callouts or schedules if needed):"
+                ),
+            }
+        ]
+        content_blocks.extend(pending)
+        self.messages.append({"role": "user", "content": content_blocks})
+        llm_client.evict_old_images(self.messages)
+
+      left = self.session.time_left()
+      if left is not None and self.messages[-1].get("role") == "tool":
+        phase_left = max(0, int((left - self.reserve_sec) // 60))
+        total_left = max(0, int(left // 60))
+        self.messages[-1]["content"] += (
+            f"\n[{self.phase_name}: ~{phase_left}m phase left |"
+            f" ~{total_left}m total left]"
+        )
+
+      if self.prompt_tokens > self.runner.compact_at():
+        await self.compact()
+
+    return await self._wrap_up(f"Turn limit reached for {self.phase_name}.")
+
+  async def _wrap_up(self, reason: str) -> str:
+    self.messages.append({
+        "role": "user",
+        "content": (
+            f"{reason} Stop calling tools immediately and reply with your"
+            " complete structured summary right now."
+        ),
+    })
+    left = self.session.time_left()
+    wrap_reserve = (
+        0.0
+        if left is None
+        else max(0.0, left - max(10.0, taskbridge.time_share(left, 45)))
+    )
+    try:
+      reply, _ = await self.runner.complete(
+          self.messages,
+          self.active_tools,
+          tool_choice="none",
+          reserve=wrap_reserve,
+          prompt_tokens=self.prompt_tokens,
+          compact_cb=self.compact,
+          head="",
+      )
+      text = llm_client.visible(reply.text)
+      if text:
+        self.last_text = text
+        if self.update_final_message:
+          self.session.final_message = text
+        return text
+    except (llm_client.CutOff, llm_client.OutOfTime, Exception):  # pylint: disable=broad-exception-caught
+      pass
+    return self.last_text or self.session.final_message
+
+  async def compact(self, *, force: bool = False) -> bool:
+    """Compacts earlier turns into a structured engineering handoff summary."""
+    tool_indices = [
+        i for i, m in enumerate(self.messages) if m.get("role") == "tool"
+    ]
+    keep = 4 if force else llm_client.KEEP_RECENT_RESULTS
+    if len(tool_indices) <= keep:
+      shortened = False
+      for m in self.messages[2:]:
+        if m.get("role") == "tool" and isinstance(m.get("content"), str):
+          if len(m["content"]) > 2000:
+            m["content"] = (
+                m["content"][:1000]
+                + "\n[... compacted ...]\n"
+                + m["content"][-500:]
+            )
+            shortened = True
+      return shortened
+
+    cut_tool = tool_indices[-keep]
+    cut = cut_tool
+    while cut > 2 and self.messages[cut - 1].get("role") != "assistant":
+      cut -= 1
+    if cut > 2 and self.messages[cut - 1].get("role") == "assistant":
+      cut -= 1
+    if cut <= 2:
+      return False
+
+    await self.session.log(
+        f"[{self.phase_name}] compacting {cut - 2} earlier messages"
+    )
+    summary_msgs = self.messages[:cut] + [
+        {"role": "user", "content": prompts.COMPACT_SUMMARY_PROMPT}
+    ]
+    llm_client.evict_old_images(summary_msgs, max_images=0)
+    try:
+      reply, _ = await self.runner.complete(
+          summary_msgs,
+          self.active_tools,
+          tool_choice="none",
+          reserve=self.reserve_sec,
+          prompt_tokens=self.prompt_tokens,
+          compact_cb=None,
+      )
+      notes = llm_client.visible(reply.text) or "(compacted prior steps)"
+    except Exception:  # pylint: disable=broad-exception-caught
+      notes = "(earlier tool turns compacted due to context window)"
+
+    self.messages = [
+        self.messages[0],
+        self.messages[1],
+        {
+            "role": "user",
+            "content": (
+                "### Compacted Engineering Handoff Notes (Earlier Steps)\n"
+                + notes
+            ),
+        },
+        *self.messages[cut:],
+    ]
+    self.prompt_tokens = self.runner.estimate_tokens(self.messages)
+    return True
+
+
+def _verdict_passed(report: str) -> bool:
+  for line in report.splitlines():
+    stripped = line.strip().upper()
+    if stripped.startswith("VERDICT:"):
+      return "PASS" in stripped and "FAIL" not in stripped
+  return False
+
+
+async def solve(session: taskbridge.Session) -> str:
+  """Main PE-Vericore task entrypoint called by taskbridge.run(solve)."""
+  t0 = time.monotonic()
+  mode = os.environ.get("HARNESS_MODE", HARNESS_MODE).strip().lower()
+  enable_vision = mode != "no-vision"
+  run_recon = mode not in ("no-recon", "direct")
+  run_verify = mode not in ("no-verify", "direct")
+
+  runner = llm_client.LLMRunner(session)
+  registry = tools.ToolRegistry(session, enable_vision=enable_vision)
+  mcp_section = await registry.connect_mcp()
+
+  total_left = session.time_left()
+  await session.log(
+      f"pe-vericore v2 starting | mode={mode} model={llm_client.MODEL} "
+      f"effort={llm_client.EFFORT} timeout={total_left}s mcp_tools={len(registry.mcp)}"
+  )
+
+  # Fast direct path for short timed tasks (e.g., smoke/MCP checks) or direct mode
+  if mode == "direct" or (
+      total_left is not None and total_left < DIRECT_THRESHOLD_SEC
+  ):
+    finish_margin = (
+        FINISH_MARGIN_SEC
+        if total_left is None
+        else min(FINISH_MARGIN_SEC, max(total_left, 0.0) / 4.0)
+    )
+    direct = PhaseLoop(
+        session,
+        runner,
+        registry,
+        phase_name="direct",
+        system_prompt=prompts.DIRECT_SYSTEM.format(
+            workdir=session.workdir,
+            mcp_section=mcp_section,
+            minutes="unlimited"
+            if total_left is None
+            else str(max(1, int(total_left // 60))),
+        ),
+        read_only=False,
+        reserve_sec=finish_margin,
+        update_final_message=True,
+    )
+    ans = await direct.run(session.instruction)
+    await _log_metrics(session, runner, registry, mode, t0, verify_rounds=0, passed=True)
+    return ans
+
+  budget = total_left if total_left is not None else 21600.0
+  finish_margin = min(FINISH_MARGIN_SEC, budget * 0.05)
+
+  # --- Phase 1: Reconnaissance & Contract Extraction ---
+  ledger = ""
+  if run_recon:
+    recon_budget = max(MIN_PHASE_SEC, min(1500.0, budget * RECON_SHARE))
+    recon_reserve = max(finish_margin, budget - recon_budget)
+    await session.log(
+        f"=== Phase 1: Recon (budget ~{int(recon_budget // 60)}m) ==="
+    )
+    recon = PhaseLoop(
+        session,
+        runner,
+        registry,
+        phase_name="phase1-recon",
+        system_prompt=prompts.RECON_SYSTEM.format(
+            workdir=session.workdir,
+            mcp_section=mcp_section,
+            phase_minutes=max(1, int(recon_budget // 60)),
+        ),
+        read_only=True,
+        reserve_sec=recon_reserve,
+        max_turns=25,
+        update_final_message=False,
+    )
+    ledger = await recon.run(
+        "Inspect the workspace and any MCP apps, then produce the Engineering"
+        " Contract Ledger for this task:\n\n"
+        + session.instruction
+    )
+
+  # --- Phase 2: Evidence-Backed Execution & Optimization ---
+  left = session.time_left()
+  if run_verify:
+    verify_reserve = (
+        finish_margin
+        if left is None
+        else max(
+            finish_margin + MIN_PHASE_SEC,
+            min(4200.0, left * VERIFY_RESERVE_SHARE),
+        )
+    )
+  else:
+    verify_reserve = finish_margin
+
+  exec_minutes = (
+      "unlimited"
+      if left is None
+      else str(max(1, int(max(0.0, left - verify_reserve) // 60)))
+  )
+  await session.log(
+      f"=== Phase 2: Execute (budget ~{exec_minutes}m, reserve ~{int(verify_reserve // 60)}m) ==="
+  )
+  worker = PhaseLoop(
+      session,
+      runner,
+      registry,
+      phase_name="phase2-execute",
+      system_prompt=prompts.WORKER_SYSTEM.format(
+          workdir=session.workdir,
+          mcp_section=mcp_section,
+          phase_minutes=exec_minutes,
+      ),
+      read_only=False,
+      reserve_sec=verify_reserve,
+      max_turns=250,
+      update_final_message=True,
+  )
+  if ledger:
+    worker_prompt = (
+        "### Original Task Instruction (Verbatim)\n"
+        f"{session.instruction}\n\n"
+        "### Phase 1 Engineering Contract Ledger\n"
+        "(Use this as your starting map, and correct anything if the raw files"
+        " show otherwise.)\n"
+        f"{ledger}\n\n"
+        "Execute the engineering task thoroughly using Python calculations,"
+        " visual inspection of drawings/PDFs, hard-constraint checks, and"
+        " optimization. Audit every deliverable before replying."
+    )
+  else:
+    worker_prompt = session.instruction
+
+  worker_summary = await worker.run(worker_prompt)
+  if worker_summary:
+    session.final_message = worker_summary
+
+  # --- Phase 3 & 4: Independent Adversarial Verification + Targeted Repair ---
+  verify_rounds = 0
+  verified_ok = False
+  max_rounds = MAX_VERIFY_ROUNDS if run_verify else 0
+  for round_idx in range(1, max_rounds + 1):
+    left = session.time_left()
+    if left is not None and left < finish_margin + 2 * MIN_PHASE_SEC:
+      await session.log(
+          f"Skipping verify round {round_idx}: only {int(left)}s remaining"
+      )
+      break
+
+    verify_rounds = round_idx
+    verify_window = (
+        900.0
+        if left is None
+        else max(MIN_PHASE_SEC, min(1200.0, (left - finish_margin) * 0.40))
+    )
+    verify_reserve_now = (
+        finish_margin
+        if left is None
+        else max(finish_margin, left - verify_window)
+    )
+    await session.log(
+        f"=== Phase 3: Adversarial Verify Round {round_idx} (budget ~{int(verify_window // 60)}m) ==="
+    )
+    verifier = PhaseLoop(
+        session,
+        runner,
+        registry,
+        phase_name=f"phase3-verify-{round_idx}",
+        system_prompt=prompts.VERIFIER_SYSTEM.format(
+            workdir=session.workdir,
+            mcp_section=mcp_section,
+            phase_minutes=max(1, int(verify_window // 60)),
+        ),
+        read_only=True,
+        reserve_sec=verify_reserve_now,
+        max_turns=35,
+        update_final_message=False,
+    )
+    verify_prompt = (
+        "### Original Task Instruction (Verbatim)\n"
+        f"{session.instruction}\n\n"
+        + (
+            f"### Phase 1 Engineering Contract Ledger\n{ledger}\n\n"
+            if ledger
+            else ""
+        )
+        + "### Harness-Observed Activity\n"
+        f"{registry.audit_summary()}\n\n"
+        "### Worker's Proposed Final Summary\n"
+        f"{worker_summary}\n\n"
+        "Audit every applicable Hard Gate now using audit_deliverable,"
+        " audit_citations, Python recomputation, and visual/MCP inspection,"
+        " then return VERDICT: PASS or VERDICT: FAIL."
+    )
+    report = await verifier.run(verify_prompt)
+    await session.log(
+        f"Verify round {round_idx} result:"
+        f" {report.splitlines()[0] if report else '(empty)'}"
+    )
+
+    if _verdict_passed(report):
+      verified_ok = True
+      await session.log(f"Adversarial verification PASSED on round {round_idx}!")
+      break
+
+    left = session.time_left()
+    if left is not None and left < finish_margin + MIN_PHASE_SEC:
+      await session.log(
+          f"Skipping repair round {round_idx}: only {int(left)}s remaining"
+      )
+      break
+
+    is_last_round = round_idx == max_rounds
+    repair_reserve = (
+        finish_margin
+        if is_last_round or left is None
+        else max(finish_margin + MIN_PHASE_SEC, left * 0.25)
+    )
+    await session.log(f"=== Phase 4: Targeted Repair Round {round_idx} ===")
+    worker.phase_name = f"phase4-repair-{round_idx}"
+    worker_summary = await worker.continue_with(
+        prompts.REPAIR_PROMPT.format(verifier_report=report),
+        reserve_sec=repair_reserve,
+    )
+    if worker_summary:
+      session.final_message = worker_summary
+
+  await _log_metrics(
+      session,
+      runner,
+      registry,
+      mode,
+      t0,
+      verify_rounds=verify_rounds,
+      passed=verified_ok,
+  )
+  return (
+      session.final_message
+      or worker_summary
+      or "Completed engineering deliverables."
+  )
+
+
+async def _log_metrics(
+    session: taskbridge.Session,
+    runner: llm_client.LLMRunner,
+    registry: tools.ToolRegistry,
+    mode: str,
+    t0: float,
+    *,
+    verify_rounds: int,
+    passed: bool,
+) -> None:
+  metrics = {
+      "mode": mode,
+      "model": llm_client.MODEL,
+      "elapsed_sec": round(time.monotonic() - t0, 1),
+      "llm_calls": runner.calls,
+      "input_tokens": runner.total_input_tokens,
+      "cache_read_tokens": runner.total_cache_read_tokens,
+      "output_tokens": runner.total_output_tokens,
+      "verify_rounds": verify_rounds,
+      "verify_passed": passed,
+      "tool_counts": dict(registry.tool_counts),
+      "modified_files": len(registry.modified_files),
+      "mcp_calls": len(registry.mcp_action_log),
+  }
+  await session.log("pe-vericore metrics: " + json.dumps(metrics))
