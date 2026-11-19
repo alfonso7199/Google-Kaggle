@@ -130,6 +130,25 @@ DELTA_FIELDS = {
 }
 
 
+VISION_PROBE = os.environ.get("VISION_PROBE", "1") == "1"
+
+
+def probe_png(size: int = 64) -> str:
+  """Valid PNG, left half red / right half blue, built without PIL."""
+  import base64, struct, zlib  # pylint: disable=import-outside-toplevel,multiple-imports
+  half = size // 2
+  row = b"\x00" + b"\xff\x00\x00" * half + b"\x00\x00\xff" * (size - half)
+
+  def chunk(tag: bytes, data: bytes) -> bytes:
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+  png = (b"\x89PNG\r\n\x1a\n"
+         + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+         + chunk(b"IDAT", zlib.compress(row * size)) + chunk(b"IEND", b""))
+  return base64.b64encode(png).decode()
+
+
 def make_client() -> openai.AsyncOpenAI:
   return openai.AsyncOpenAI(
       base_url=os.environ.get("MODEL_BASE_URL")
@@ -563,6 +582,66 @@ class LLMRunner:
   @property
   def effort_level(self) -> str:
     return str(self.effort.get("reasoning_effort") or "none")
+
+  async def probe_vision(self) -> bool:
+    """Checks once whether the model really sees images.
+
+    Some endpoints accept `image_url` with 200 OK but the model is text-only
+    (it answers "I can't see images"), which would waste turns on vision
+    tools. The probe shows a red|blue PNG and passes only if both colours are
+    named. Inconclusive outcomes (empty reply, network/5xx errors) keep vision
+    enabled; the 400 image fallback in _remedy() still applies later.
+    """
+    if not VISION_PROBE:
+      return True
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": (
+            "Name the two colours shown in this image, left then right."
+            " Answer with two words only.")},
+        {"type": "image_url",
+         "image_url": {"url": f"data:image/png;base64,{probe_png()}"}},
+    ]}]
+    try:
+      resp = await asyncio.wait_for(
+          self.client.chat.completions.create(
+              model=MODEL, messages=messages, **{self.token_limit: 4096}
+          ),
+          timeout=120,
+      )
+    except openai.APIStatusError as exc:
+      if exc.status_code == 400 and IMAGE_UNSUPPORTED.search(str(exc)):
+        await self.session.log("vision probe: endpoint rejects images")
+        return False
+      await self.session.log(f"vision probe inconclusive: {str(exc)[:160]}")
+      return True
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"vision probe inconclusive: {str(exc)[:160]}")
+      return True
+    if not hasattr(resp, "choices"):  # proxy answered in an unexpected shape
+      await self.session.log("vision probe inconclusive: unexpected response")
+      return True
+    u = getattr(resp, "usage", None)
+    if u is not None:
+      details = getattr(u, "prompt_tokens_details", None)
+      prompt = getattr(u, "prompt_tokens", 0) or 0
+      completion = getattr(u, "completion_tokens", 0) or 0
+      cached = getattr(details, "cached_tokens", 0) or 0
+      self.total_input_tokens += prompt
+      self.total_output_tokens += completion
+      self.total_cache_read_tokens += cached
+      await self.session.usage(MODEL, prompt, completion, cached)
+    text = ""
+    if resp.choices:
+      text = visible(resp.choices[0].message.content or "").lower()
+    if not text.strip():
+      await self.session.log("vision probe inconclusive: empty reply")
+      return True
+    sees = "red" in text and "blue" in text
+    await self.session.log(
+        f"vision probe: {'model sees images' if sees else 'model is blind'}"
+        f" (reply: {text.strip()[:60]!r})"
+    )
+    return sees
 
   def room(self, prompt_tokens: int) -> int | None:
     if not self.context_window:

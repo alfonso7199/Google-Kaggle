@@ -320,8 +320,13 @@ async def solve(session: taskbridge.Session) -> str:
 
   runner = llm_client.LLMRunner(session)
   await checkpoint.mark_start(session)
+  if enable_vision and not await runner.probe_vision():
+    enable_vision = False
+    runner.images_supported = False
   registry = tools.ToolRegistry(session, enable_vision=enable_vision)
   mcp_section = await registry.connect_mcp()
+  if not enable_vision:
+    mcp_section = prompts.NO_VISION_NOTE + mcp_section
 
   total_left = session.time_left()
   await session.log(

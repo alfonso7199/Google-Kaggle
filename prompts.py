@@ -205,3 +205,9 @@ How to work:
 - You have about {minutes} minutes in total.
 - When finished, reply without calling a tool with a concise, complete summary of what you delivered and where.
 """
+
+
+NO_VISION_NOTE = """
+
+### Vision tools unavailable
+This model cannot see images, so `view_image` and `render_pdf_pages` are not offered (ignore any mention of them). Read drawings and PDFs from their text and structure instead: extract PDF text and tables with Python (pypdf, pdfplumber or `pdftotext -layout` when installed), parse `.dxf` entities and `.ifc` objects programmatically, and read schedules from `.xlsx`/`.csv`. Where an image-only sheet holds a value you cannot recover, say so explicitly instead of guessing."""
