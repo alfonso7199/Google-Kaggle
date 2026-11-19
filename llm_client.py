@@ -29,6 +29,21 @@ MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
+_DEFAULT_PHASE_EFFORT = "high"
+# Per-phase effort (Pareto cost control). Explicit REASONING_EFFORT overrides all.
+# Recon gets the deep budget (one-off, sets the contract); the long worker loop
+# and the verifier run at `high` unless overridden.
+RECON_EFFORT = os.environ.get("REASONING_EFFORT") or os.environ.get(
+    "RECON_EFFORT", EFFORT
+)
+WORKER_EFFORT = os.environ.get("REASONING_EFFORT") or os.environ.get(
+    "WORKER_EFFORT", _DEFAULT_PHASE_EFFORT
+)
+VERIFY_EFFORT = os.environ.get("REASONING_EFFORT") or os.environ.get(
+    "VERIFY_EFFORT", _DEFAULT_PHASE_EFFORT
+)
+# When an endpoint rejects an effort value, try the next lower one.
+EFFORT_FALLBACK = {"max": "high", "xhigh": "high", "high": "medium"}
 RESPONSES_MODELS = ("gpt-6",)
 RESPONSES_ONLY = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
@@ -497,6 +512,8 @@ class LLMRunner:
     self.max_output = self.output_ceiling
     self.token_limit = "max_completion_tokens"
     self.effort: dict[str, Any] = {"reasoning_effort": EFFORT}
+    self.effort_supported = True
+    self.rejected_efforts: set[str | None] = set()
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.images_supported = True
     # Telemetry for Pareto budgeting
@@ -504,6 +521,25 @@ class LLMRunner:
     self.total_output_tokens = 0
     self.total_cache_read_tokens = 0
     self.calls = 0
+
+  def set_effort(self, level: str | None) -> None:
+    """Selects the reasoning effort for the next calls (per harness phase).
+
+    Levels the endpoint already rejected are downgraded via EFFORT_FALLBACK;
+    if the endpoint rejects the parameter entirely it stays disabled.
+    """
+    if not self.effort_supported or not level:
+      return
+    while level in self.rejected_efforts:
+      level = EFFORT_FALLBACK.get(level)
+      if not level:
+        self.effort = {}
+        return
+    self.effort = {"reasoning_effort": level}
+
+  @property
+  def effort_level(self) -> str:
+    return str(self.effort.get("reasoning_effort") or "none")
 
   def room(self, prompt_tokens: int) -> int | None:
     if not self.context_window:
@@ -662,7 +698,14 @@ class LLMRunner:
       self.token_limit = "max_tokens"
       return True, prompt_tokens
     if self.effort and re.search(r"reasoning[._]effort", error):
-      self.effort = {}
+      rejected = self.effort.get("reasoning_effort")
+      self.rejected_efforts.add(rejected)
+      fallback = EFFORT_FALLBACK.get(rejected)
+      if fallback and fallback not in self.rejected_efforts:
+        self.effort = {"reasoning_effort": fallback}
+      else:
+        self.effort = {}
+        self.effort_supported = False
       return True, prompt_tokens
     if self._shrink_output(error):
       return True, prompt_tokens

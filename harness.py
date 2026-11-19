@@ -7,7 +7,9 @@ Configurable via environment variables in `submission.yaml` for clean ablations:
 - `HARNESS_MODE`: `full` (default) | `no-verify` | `no-recon` | `no-vision` | `direct`
 - `MAX_VERIFY_ROUNDS`: max adversarial verify+repair cycles (default 2)
 - `MAX_OUTPUT_TOKENS`, `COMPACT_AT_TOKENS`, `MAX_IMAGES_IN_CONTEXT`, `IMAGE_MAX_DIM`
-- `REASONING_EFFORT`: override reasoning effort (default `max` for Claude/GLM, `high` for Gemini)
+- `REASONING_EFFORT`: global override for every phase
+- `RECON_EFFORT` / `WORKER_EFFORT` / `VERIFY_EFFORT`: per-phase effort
+  (defaults: recon = model default (`max` for Claude/GLM), worker/verify = `high`)
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import os
 import time
 from typing import Any
 
+import checkpoint
 import llm_client
 import prompts
 import taskbridge
@@ -46,6 +49,7 @@ class PhaseLoop:
       reserve_sec: float,
       max_turns: int = 200,
       update_final_message: bool = False,
+      effort: str | None = None,
   ) -> None:
     self.session = session
     self.runner = runner
@@ -55,6 +59,7 @@ class PhaseLoop:
     self.reserve_sec = reserve_sec
     self.max_turns = max_turns
     self.update_final_message = update_final_message
+    self.effort = effort
     self.active_tools = registry.get_tools(read_only=read_only)
     self.messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt}
@@ -86,6 +91,7 @@ class PhaseLoop:
         )
 
       try:
+        self.runner.set_effort(self.effort)
         reply, self.prompt_tokens = await self.runner.complete(
             self.messages,
             self.active_tools,
@@ -200,6 +206,7 @@ class PhaseLoop:
         else max(0.0, left - max(10.0, taskbridge.time_share(left, 45)))
     )
     try:
+      self.runner.set_effort(self.effort)
       reply, _ = await self.runner.complete(
           self.messages,
           self.active_tools,
@@ -255,6 +262,7 @@ class PhaseLoop:
     ]
     llm_client.evict_old_images(summary_msgs, max_images=0)
     try:
+      self.runner.set_effort(self.effort)
       reply, _ = await self.runner.complete(
           summary_msgs,
           self.active_tools,
@@ -283,12 +291,23 @@ class PhaseLoop:
     return True
 
 
-def _verdict_passed(report: str) -> bool:
-  for line in report.splitlines():
-    stripped = line.strip().upper()
+def _verdict(report: str) -> str:
+  """Returns "pass", "fail" or "none" (no explicit verdict line found).
+
+  The last VERDICT line wins (the verifier may restate it at the end). A
+  missing verdict (verifier ran out of time / turns) is inconclusive and must
+  not trigger a repair that could damage deliverables.
+  """
+  verdict = "none"
+  for line in (report or "").splitlines():
+    stripped = line.strip().strip("*#` ").upper()
     if stripped.startswith("VERDICT:"):
-      return "PASS" in stripped and "FAIL" not in stripped
-  return False
+      body = stripped[len("VERDICT:"):]
+      if "FAIL" in body:
+        verdict = "fail"
+      elif "PASS" in body:
+        verdict = "pass"
+  return verdict
 
 
 async def solve(session: taskbridge.Session) -> str:
@@ -300,13 +319,14 @@ async def solve(session: taskbridge.Session) -> str:
   run_verify = mode not in ("no-verify", "direct")
 
   runner = llm_client.LLMRunner(session)
+  await checkpoint.mark_start(session)
   registry = tools.ToolRegistry(session, enable_vision=enable_vision)
   mcp_section = await registry.connect_mcp()
 
   total_left = session.time_left()
   await session.log(
       f"pe-vericore v2 starting | mode={mode} model={llm_client.MODEL} "
-      f"effort={llm_client.EFFORT} timeout={total_left}s mcp_tools={len(registry.mcp)}"
+      f"effort(recon/worker/verify)={llm_client.RECON_EFFORT}/{llm_client.WORKER_EFFORT}/{llm_client.VERIFY_EFFORT} timeout={total_left}s mcp_tools={len(registry.mcp)}"
   )
 
   # Fast direct path for short timed tasks (e.g., smoke/MCP checks) or direct mode
@@ -333,6 +353,7 @@ async def solve(session: taskbridge.Session) -> str:
         read_only=False,
         reserve_sec=finish_margin,
         update_final_message=True,
+        effort=llm_client.WORKER_EFFORT,
     )
     ans = await direct.run(session.instruction)
     await _log_metrics(session, runner, registry, mode, t0, verify_rounds=0, passed=True)
@@ -363,6 +384,7 @@ async def solve(session: taskbridge.Session) -> str:
         reserve_sec=recon_reserve,
         max_turns=25,
         update_final_message=False,
+        effort=llm_client.RECON_EFFORT,
     )
     ledger = await recon.run(
         "Inspect the workspace and any MCP apps, then produce the Engineering"
@@ -406,6 +428,7 @@ async def solve(session: taskbridge.Session) -> str:
       reserve_sec=verify_reserve,
       max_turns=250,
       update_final_message=True,
+      effort=llm_client.WORKER_EFFORT,
   )
   if ledger:
     worker_prompt = (
@@ -429,6 +452,8 @@ async def solve(session: taskbridge.Session) -> str:
   # --- Phase 3 & 4: Independent Adversarial Verification + Targeted Repair ---
   verify_rounds = 0
   verified_ok = False
+  verdicts: list[str] = []
+  rollbacks = 0
   max_rounds = MAX_VERIFY_ROUNDS if run_verify else 0
   for round_idx in range(1, max_rounds + 1):
     left = session.time_left()
@@ -466,6 +491,7 @@ async def solve(session: taskbridge.Session) -> str:
         reserve_sec=verify_reserve_now,
         max_turns=35,
         update_final_message=False,
+        effort=llm_client.VERIFY_EFFORT,
     )
     verify_prompt = (
         "### Original Task Instruction (Verbatim)\n"
@@ -489,9 +515,17 @@ async def solve(session: taskbridge.Session) -> str:
         f" {report.splitlines()[0] if report else '(empty)'}"
     )
 
-    if _verdict_passed(report):
+    verdict = _verdict(report)
+    verdicts.append(verdict)
+    if verdict == "pass":
       verified_ok = True
       await session.log(f"Adversarial verification PASSED on round {round_idx}!")
+      break
+    if verdict == "none":
+      await session.log(
+          f"Verify round {round_idx} returned no explicit VERDICT;"
+          " keeping current deliverables (no repair)."
+      )
       break
 
     left = session.time_left()
@@ -508,11 +542,40 @@ async def solve(session: taskbridge.Session) -> str:
         else max(finish_margin + MIN_PHASE_SEC, left * 0.25)
     )
     await session.log(f"=== Phase 4: Targeted Repair Round {round_idx} ===")
+    snap = await checkpoint.snapshot(session, f"pre-repair-{round_idx}")
+    guarded = snap is not None and bool(checkpoint.deliverable_paths(snap))
+    score_before = (
+        await checkpoint.defect_score(
+            session, checkpoint.deliverable_paths(snap)
+        )
+        if guarded
+        else 0
+    )
+    summary_before = worker_summary
     worker.phase_name = f"phase4-repair-{round_idx}"
     worker_summary = await worker.continue_with(
         prompts.REPAIR_PROMPT.format(verifier_report=report),
         reserve_sec=repair_reserve,
     )
+    if guarded:
+      score_after = await checkpoint.defect_score(
+          session, checkpoint.deliverable_paths(snap)
+      )
+      await session.log(
+          f"Repair round {round_idx} deterministic defect score:"
+          f" {score_before} -> {score_after}"
+      )
+      if score_after > score_before and await checkpoint.restore(
+          session, snap
+      ):
+        rollbacks += 1
+        worker_summary = summary_before
+        session.final_message = summary_before
+        await session.log(
+            f"Repair round {round_idx} made deliverables worse; rolled back"
+            " and stopping repairs."
+        )
+        break
     if worker_summary:
       session.final_message = worker_summary
 
@@ -524,6 +587,8 @@ async def solve(session: taskbridge.Session) -> str:
       t0,
       verify_rounds=verify_rounds,
       passed=verified_ok,
+      verdicts=verdicts,
+      rollbacks=rollbacks,
   )
   return (
       session.final_message
@@ -541,6 +606,8 @@ async def _log_metrics(
     *,
     verify_rounds: int,
     passed: bool,
+    verdicts: list[str] | None = None,
+    rollbacks: int = 0,
 ) -> None:
   metrics = {
       "mode": mode,
@@ -552,6 +619,14 @@ async def _log_metrics(
       "output_tokens": runner.total_output_tokens,
       "verify_rounds": verify_rounds,
       "verify_passed": passed,
+      "verdicts": verdicts or [],
+      "repair_rollbacks": rollbacks,
+      "effort": {
+          "recon": llm_client.RECON_EFFORT,
+          "worker": llm_client.WORKER_EFFORT,
+          "verify": llm_client.VERIFY_EFFORT,
+          "active": runner.effort_level,
+      },
       "tool_counts": dict(registry.tool_counts),
       "modified_files": len(registry.modified_files),
       "mcp_calls": len(registry.mcp_action_log),
