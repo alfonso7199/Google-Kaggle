@@ -32,6 +32,12 @@ FINISH_MARGIN_SEC = 180
 MIN_PHASE_SEC = 150
 MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
 HARNESS_MODE = os.environ.get("HARNESS_MODE", "full").strip().lower()
+DIRECT_MAX_TURNS = int(os.environ.get("DIRECT_MAX_TURNS", "400"))
+RECON_MAX_TURNS = int(os.environ.get("RECON_MAX_TURNS", "30"))
+WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "400"))
+VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "45"))
+REPAIR_MAX_TURNS = int(os.environ.get("REPAIR_MAX_TURNS", "80"))
+LOW_TURNS_WARN = 25
 
 
 class PhaseLoop:
@@ -73,10 +79,16 @@ class PhaseLoop:
     return await self._loop()
 
   async def continue_with(
-      self, user_message: str, *, reserve_sec: float | None = None
+      self,
+      user_message: str,
+      *,
+      reserve_sec: float | None = None,
+      extra_turns: int | None = None,
   ) -> str:
     if reserve_sec is not None:
       self.reserve_sec = reserve_sec
+    if extra_turns is not None:
+      self.max_turns = self.turns + max(1, extra_turns)
     self.messages.append({"role": "user", "content": user_message})
     return await self._loop()
 
@@ -161,6 +173,34 @@ class PhaseLoop:
             "content": result,
         })
 
+      left = self.session.time_left()
+      turns_left = max(0, self.max_turns - self.turns)
+      if self.messages and self.messages[-1].get("role") == "tool":
+        status_parts = [
+            f"turn {self.turns}/{self.max_turns} ({turns_left} left)"
+        ]
+        phase_left: int | None = None
+        if left is not None:
+          phase_left = max(0, int((left - self.reserve_sec) // 60))
+          total_left = max(0, int(left // 60))
+          status_parts.append(
+              f"~{phase_left}m phase left | ~{total_left}m total left"
+          )
+        note = f"\n[{self.phase_name}: {' | '.join(status_parts)}]"
+        if (
+            not self.read_only
+            and (
+                turns_left <= LOW_TURNS_WARN
+                or (phase_left is not None and phase_left <= 15)
+            )
+        ):
+          note += (
+              "\n[WARNING: low phase budget — finish writing, recalculating,"
+              " and auditing ALL required deliverable files at their exact"
+              " required paths NOW!]"
+          )
+        self.messages[-1]["content"] += note
+
       pending = self.registry.pop_pending_images()
       if pending:
         content_blocks: list[dict[str, Any]] = [
@@ -168,23 +208,15 @@ class PhaseLoop:
                 "type": "text",
                 "text": (
                     "Visual attachment(s) from your tool call(s) above —"
-                    " inspect carefully (use crop_box to zoom into fine"
-                    " callouts or schedules if needed):"
+                    " inspect carefully, transcribe extracted values to"
+                    " `/tmp/_pe_work/drawing_notes.md`, and use crop_box only"
+                    " for fine callouts or schedules:"
                 ),
             }
         ]
         content_blocks.extend(pending)
         self.messages.append({"role": "user", "content": content_blocks})
         llm_client.evict_old_images(self.messages)
-
-      left = self.session.time_left()
-      if left is not None and self.messages[-1].get("role") == "tool":
-        phase_left = max(0, int((left - self.reserve_sec) // 60))
-        total_left = max(0, int(left // 60))
-        self.messages[-1]["content"] += (
-            f"\n[{self.phase_name}: ~{phase_left}m phase left |"
-            f" ~{total_left}m total left]"
-        )
 
       if self.prompt_tokens > self.runner.compact_at():
         await self.compact()
@@ -357,11 +389,21 @@ async def solve(session: taskbridge.Session) -> str:
         ),
         read_only=False,
         reserve_sec=finish_margin,
+        max_turns=DIRECT_MAX_TURNS,
         update_final_message=True,
         effort=llm_client.WORKER_EFFORT,
     )
     ans = await direct.run(session.instruction)
-    await _log_metrics(session, runner, registry, mode, t0, verify_rounds=0, passed=True)
+    await _log_metrics(
+        session,
+        runner,
+        registry,
+        mode,
+        t0,
+        verify_rounds=0,
+        passed=True,
+        phase_turns={"direct": direct.turns},
+    )
     return ans
 
   budget = total_left if total_left is not None else 21600.0
@@ -369,6 +411,7 @@ async def solve(session: taskbridge.Session) -> str:
 
   # --- Phase 1: Reconnaissance & Contract Extraction ---
   ledger = ""
+  recon_turns = 0
   if run_recon:
     recon_budget = max(MIN_PHASE_SEC, min(1500.0, budget * RECON_SHARE))
     recon_reserve = max(finish_margin, budget - recon_budget)
@@ -387,7 +430,7 @@ async def solve(session: taskbridge.Session) -> str:
         ),
         read_only=True,
         reserve_sec=recon_reserve,
-        max_turns=25,
+        max_turns=RECON_MAX_TURNS,
         update_final_message=False,
         effort=llm_client.RECON_EFFORT,
     )
@@ -396,6 +439,7 @@ async def solve(session: taskbridge.Session) -> str:
         " Contract Ledger for this task:\n\n"
         + session.instruction
     )
+    recon_turns = recon.turns
 
   # --- Phase 2: Evidence-Backed Execution & Optimization ---
   left = session.time_left()
@@ -417,7 +461,7 @@ async def solve(session: taskbridge.Session) -> str:
       else str(max(1, int(max(0.0, left - verify_reserve) // 60)))
   )
   await session.log(
-      f"=== Phase 2: Execute (budget ~{exec_minutes}m, reserve ~{int(verify_reserve // 60)}m) ==="
+      f"=== Phase 2: Execute (budget ~{exec_minutes}m, reserve ~{int(verify_reserve // 60)}m, max_turns={WORKER_MAX_TURNS}) ==="
   )
   worker = PhaseLoop(
       session,
@@ -431,7 +475,7 @@ async def solve(session: taskbridge.Session) -> str:
       ),
       read_only=False,
       reserve_sec=verify_reserve,
-      max_turns=250,
+      max_turns=WORKER_MAX_TURNS,
       update_final_message=True,
       effort=llm_client.WORKER_EFFORT,
   )
@@ -451,6 +495,7 @@ async def solve(session: taskbridge.Session) -> str:
     worker_prompt = session.instruction
 
   worker_summary = await worker.run(worker_prompt)
+  worker_phase2_turns = worker.turns
   if worker_summary:
     session.final_message = worker_summary
 
@@ -459,6 +504,8 @@ async def solve(session: taskbridge.Session) -> str:
   verified_ok = False
   verdicts: list[str] = []
   rollbacks = 0
+  verify_turns_total = 0
+  repair_turns_total = 0
   max_rounds = MAX_VERIFY_ROUNDS if run_verify else 0
   for round_idx in range(1, max_rounds + 1):
     left = session.time_left()
@@ -482,6 +529,15 @@ async def solve(session: taskbridge.Session) -> str:
     await session.log(
         f"=== Phase 3: Adversarial Verify Round {round_idx} (budget ~{int(verify_window // 60)}m) ==="
     )
+    produced_now = await checkpoint.list_produced(session)
+    produced_str = (
+        "\n".join(
+            f"  - {item['path']} ({item['size']} bytes)"
+            for item in produced_now
+        )
+        if produced_now
+        else "  (NONE — no files created or modified under guarded directories since task start!)"
+    )
     verifier = PhaseLoop(
         session,
         runner,
@@ -494,7 +550,7 @@ async def solve(session: taskbridge.Session) -> str:
         ),
         read_only=True,
         reserve_sec=verify_reserve_now,
-        max_turns=35,
+        max_turns=VERIFY_MAX_TURNS,
         update_final_message=False,
         effort=llm_client.VERIFY_EFFORT,
     )
@@ -506,7 +562,9 @@ async def solve(session: taskbridge.Session) -> str:
             if ledger
             else ""
         )
-        + "### Harness-Observed Activity\n"
+        + "### Harness-Observed Files Created/Modified on Disk Since Task Start\n"
+        f"{produced_str}\n\n"
+        "### Harness-Observed Tool Activity\n"
         f"{registry.audit_summary()}\n\n"
         "### Worker's Proposed Final Summary\n"
         f"{worker_summary}\n\n"
@@ -515,9 +573,13 @@ async def solve(session: taskbridge.Session) -> str:
         " then return VERDICT: PASS or VERDICT: FAIL."
     )
     report = await verifier.run(verify_prompt)
+    verify_turns_total += verifier.turns
+    report_digest = " | ".join(
+        l.strip() for l in (report or "").splitlines() if l.strip()
+    )[:1200]
     await session.log(
-        f"Verify round {round_idx} result:"
-        f" {report.splitlines()[0] if report else '(empty)'}"
+        f"Verify round {round_idx} result (turns={verifier.turns}):"
+        f" {report_digest or '(empty)'}"
     )
 
     verdict = _verdict(report)
@@ -546,7 +608,9 @@ async def solve(session: taskbridge.Session) -> str:
         if is_last_round or left is None
         else max(finish_margin + MIN_PHASE_SEC, left * 0.25)
     )
-    await session.log(f"=== Phase 4: Targeted Repair Round {round_idx} ===")
+    await session.log(
+        f"=== Phase 4: Targeted Repair Round {round_idx} (extra_turns={REPAIR_MAX_TURNS}) ==="
+    )
     snap = await checkpoint.snapshot(session, f"pre-repair-{round_idx}")
     guarded = snap is not None and bool(checkpoint.deliverable_paths(snap))
     score_before = (
@@ -558,10 +622,17 @@ async def solve(session: taskbridge.Session) -> str:
     )
     summary_before = worker_summary
     mcp_calls_before = len(registry.mcp_action_log)
+    turns_before_repair = worker.turns
     worker.phase_name = f"phase4-repair-{round_idx}"
     worker_summary = await worker.continue_with(
         prompts.REPAIR_PROMPT.format(verifier_report=report),
         reserve_sec=repair_reserve,
+        extra_turns=REPAIR_MAX_TURNS,
+    )
+    repair_used_turns = worker.turns - turns_before_repair
+    repair_turns_total += repair_used_turns
+    await session.log(
+        f"Repair round {round_idx} completed in {repair_used_turns} turn(s)."
     )
     if guarded:
       score_after = await checkpoint.defect_score(
@@ -603,6 +674,12 @@ async def solve(session: taskbridge.Session) -> str:
       passed=verified_ok,
       verdicts=verdicts,
       rollbacks=rollbacks,
+      phase_turns={
+          "recon": recon_turns,
+          "worker": worker_phase2_turns,
+          "verify": verify_turns_total,
+          "repair": repair_turns_total,
+      },
   )
   return (
       session.final_message
@@ -622,6 +699,7 @@ async def _log_metrics(
     passed: bool,
     verdicts: list[str] | None = None,
     rollbacks: int = 0,
+    phase_turns: dict[str, int] | None = None,
 ) -> None:
   metrics = {
       "mode": mode,
@@ -635,6 +713,7 @@ async def _log_metrics(
       "verify_passed": passed,
       "verdicts": verdicts or [],
       "repair_rollbacks": rollbacks,
+      "phase_turns": phase_turns or {},
       "effort": {
           "recon": llm_client.RECON_EFFORT,
           "worker": llm_client.WORKER_EFFORT,

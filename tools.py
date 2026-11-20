@@ -709,9 +709,10 @@ class ToolRegistry:
         "_label": label,
     })
     return (
-        f"Attached image {label}. Inspect it visually in this turn; call"
-        " view_image with crop_box=[x0,y0,x1,y1] to zoom in on fine text or"
-        " dimensions."
+        f"Attached image {label}. Inspect it visually now and immediately"
+        " record all extracted dimensions, coordinates, schedules, and callouts"
+        " in `/tmp/_pe_work/drawing_notes.md` (older images are evicted from"
+        " context). Use crop_box=[x0,y0,x1,y1] only for unreadable fine text."
     )
 
   async def _render_pdf_pages(self, args: dict[str, Any]) -> str:
@@ -754,7 +755,8 @@ class ToolRegistry:
 
     return (
         f"PDF {path} has {total_pages} page(s). Attached rendered page"
-        " image(s):\n"
+        " image(s) (record extracted values/callouts in `/tmp/_pe_work/` before"
+        " moving on since older images are evicted):\n"
         + "\n".join(f"- {info}" for info in rendered_info)
     )
 

@@ -75,6 +75,35 @@ open(os.path.join(snap, "taken"), "w").close()
 print(json.dumps({"ok": True, "produced": produced, "skipped": skipped, "bytes": total}))
 '''
 
+# argv: roots_json marker
+LIST_PRODUCED_SCRIPT = r'''
+import json, os, sys
+roots_raw, marker = sys.argv[1], sys.argv[2]
+roots = json.loads(roots_raw) if roots_raw.startswith("[") else [roots_raw]
+t0 = os.path.getmtime(marker) if os.path.exists(marker) else 0.0
+produced, seen = [], set()
+for root in roots:
+    if not root or not os.path.isdir(root):
+        continue
+    for dp, dns, fns in os.walk(root):
+        if dp.startswith("/tmp") or dp.startswith("/proc"):
+            dns[:] = []
+            continue
+        dns[:] = [d for d in dns if d not in (".git", "__pycache__", "node_modules")]
+        for fn in sorted(fns):
+            p = os.path.join(dp, fn)
+            if p in seen:
+                continue
+            seen.add(p)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if st.st_mtime > t0 and os.path.isfile(p) and not os.path.islink(p):
+                produced.append({"path": p, "size": st.st_size})
+print(json.dumps({"ok": True, "produced": produced[:80]}))
+'''
+
 # argv: workdir_or_roots snap_dir
 RESTORE_SCRIPT = r'''
 import json, os, sys, tarfile
@@ -224,3 +253,21 @@ async def defect_score(
 
 def deliverable_paths(snap: dict[str, Any]) -> list[str]:
   return list(snap.get("produced") or [])
+
+
+async def list_produced(session: taskbridge.Session) -> list[dict[str, Any]]:
+  """Lists agent-created/modified files under guarded roots since task start."""
+  if session.workdir.rstrip("/") in ("", "/tmp"):
+    return []
+  roots = output_roots(session.instruction or "", session.workdir)
+  cmd = tools._inline_py_command(  # pylint: disable=protected-access
+      LIST_PRODUCED_SCRIPT, [json.dumps(roots), MARKER]
+  )
+  try:
+    res = await session.exec(cmd, timeout_sec=60)
+    info = json.loads(res.get("output") or "{}")
+    if info.get("ok"):
+      return list(info.get("produced") or [])
+  except (taskbridge.TaskError, RuntimeError, ValueError):
+    pass
+  return []
