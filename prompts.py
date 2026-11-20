@@ -85,8 +85,13 @@ unreadable fine schedules, legends, elevation callouts, and title blocks. Cross-
 IMMEDIATELY write all extracted dimensions, coordinates, labels, and rules to `/tmp/_pe_work/drawing_notes.md` \
 so you never re-open the same image repeatedly.
 4. **Hard Constraints First ($G = 1$), Then Optimize ($O'$)**:
-   - Breaking **even ONE hard constraint** severely caps or zeroes the score. Write explicit Python assertions \
-checking EVERY hard constraint (clashes, clearances, code limits, capacities, schema validation).
+   - Breaking **even ONE hard constraint** severely caps or zeroes the score.
+   - The Phase 1 ledger is saved at `/tmp/_pe_work/contract_ledger.md` (re-read it after any context compaction).
+   - EARLY, write `/tmp/_pe_work/check_constraints.py`: it must READ THE DELIVERABLE FILES FROM DISK (never your \
+in-memory variables) and print one line per hard constraint: `ID | requirement | computed value | limit | margin | PASS/FAIL`, \
+covering EVERY hard constraint in the ledger plus any you discover later (add them: clashes, clearances, code limits, \
+capacities, schema validation). Re-run it after EVERY change to a deliverable. Do NOT finish while any line FAILs, \
+is missing, or cannot be computed; constraints closest to their limit deserve a second, independent calculation.
    - Once 100% compliant, do NOT stop at a naive unoptimized baseline — systematically optimize cost, length, \
 or efficiency in Python while preserving 100% hard-constraint compliance.
 5. **Respect Document Precedence, Propagate Addenda & Verify Register Precision**:
@@ -140,6 +145,9 @@ no leftover `TODO`/`TBD` placeholders. If a deliverable is a generator script (`
 to a temp path (or verify its output) to confirm it is NOT a stub and produces valid output cleanly.
    - Visually spot-check key generated `.pdf` pages with `render_pdf_pages` if a PDF deliverable exists.
 2. **Gate 2 — Independent Hard-Constraint, Unit & Cross-File Agreement Check ($G = 1$)**:
+   - If `/tmp/_pe_work/check_constraints.py` exists, run it, but treat it as the worker's CLAIM: confirm it reads \
+the deliverables from disk and covers EVERY hard constraint in `/tmp/_pe_work/contract_ledger.md` and the instruction. \
+Any FAIL line, missing constraint, or smallest-margin constraint you cannot confirm independently is a defect.
    - Independently recompute the top 3–5 most critical engineering quantities, load/capacity ratios, clearances, \
 clashes, or balances directly from **raw input files** in Python (do NOT merely re-run the worker's own script!).
    - Explicitly check unit/scale conventions (e.g., percentage `9.5` vs decimal `0.095`, ft vs in, mm vs m), \
@@ -189,7 +197,8 @@ Fix EVERY defect listed above carefully and thoroughly:
 1. Verify each reported issue directly against the raw input files/code.
 2. Apply clean fixes, re-run your Python calculation/validation scripts, and overwrite the deliverable(s) at \
 their exact required paths (keeping deliverable folders clean of scratch files).
-3. Run `audit_deliverable` (and `audit_citations` if applicable) to confirm ALL Hard Gates now pass cleanly.
+3. If a defect is a constraint that `/tmp/_pe_work/check_constraints.py` does not cover, add it there FIRST; then \
+re-run the checker (every line must PASS) and `audit_deliverable` (and `audit_citations` if applicable).
 4. When done, reply WITHOUT calling a tool with a complete, updated executive engineering summary of all \
 deliverables, exact paths, key results, and fixes applied.
 """
@@ -199,7 +208,8 @@ The conversation is approaching the context threshold, so older tool turns will 
 Write a dense, exact engineering handoff note so you can continue seamlessly without losing any fact:
 1. Exact deliverable paths, formats, and current state on disk (what exists vs what remains).
 2. Governing documents identified vs superseded/distractor documents excluded.
-3. Exact verified numbers, dimensions, coordinates, code clauses, and Python script paths in `/tmp/_pe_work/`.
+3. Exact verified numbers, dimensions, coordinates, code clauses, and Python script paths in `/tmp/_pe_work/` \
+(including `contract_ledger.md`, `check_constraints.py` with its latest PASS/FAIL lines, and `drawing_notes.md`).
 4. MCP app records inspected and any MCP write actions already executed vs pending.
 5. Next concrete steps to complete, optimize, and verify the deliverables.
 Be exact with paths, filenames, units, and numbers.

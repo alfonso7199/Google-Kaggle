@@ -31,9 +31,30 @@ DELIVERABLE_EXTS = (
 )
 MAX_AUDITED_FILES = 30
 
+
+def parse_json_output(text: str | None) -> dict[str, Any]:
+  """Parses the JSON report a container script prints, tolerating noise.
+
+  session.exec merges stderr into the output, so a DeprecationWarning (e.g.
+  tarfile.extractall on Python 3.12+) can precede the JSON line. A failed
+  parse here once reported a rollback that HAD happened as "not restored".
+  The last line that parses as a JSON object wins.
+  """
+  for line in reversed((text or "").strip().splitlines()):
+    line = line.strip()
+    if line.startswith("{"):
+      try:
+        obj = json.loads(line)
+      except ValueError:
+        continue
+      if isinstance(obj, dict):
+        return obj
+  raise ValueError(f"no JSON object in script output: {(text or '')[:200]!r}")
+
 # argv: roots_json marker snap_dir
 SNAPSHOT_SCRIPT = r'''
-import json, os, sys, tarfile
+import json, os, sys, tarfile, warnings
+warnings.filterwarnings("ignore")
 roots_raw, marker, snap = sys.argv[1], sys.argv[2], sys.argv[3]
 roots = json.loads(roots_raw) if roots_raw.startswith("[") else [roots_raw]
 MAX_FILE = 64 * 1024 * 1024
@@ -106,7 +127,8 @@ print(json.dumps({"ok": True, "produced": produced[:80]}))
 
 # argv: workdir_or_roots snap_dir
 RESTORE_SCRIPT = r'''
-import json, os, sys, tarfile
+import json, os, sys, tarfile, warnings
+warnings.filterwarnings("ignore")
 roots_raw, snap = sys.argv[1], sys.argv[2]
 with open(os.path.join(snap, "manifest.json")) as f:
     man = json.load(f)
@@ -133,7 +155,10 @@ for root in roots:
             except OSError:
                 pass
 with tarfile.open(os.path.join(snap, "files.tar")) as tf:
-    tf.extractall("/")
+    if hasattr(tarfile, "data_filter"):  # py>=3.12: keep pre-3.14 semantics
+        tf.extractall("/", filter="fully_trusted")
+    else:
+        tf.extractall("/")
 print(json.dumps({"ok": True, "restored": len(man["produced"]), "removed": removed}))
 '''
 
@@ -195,7 +220,7 @@ async def snapshot(
   )
   try:
     res = await session.exec(cmd, timeout_sec=300)
-    info = json.loads(res.get("output") or "{}")
+    info = parse_json_output(res.get("output"))
   except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
     await session.log(f"checkpoint: snapshot {name} failed: {exc}")
     return None
@@ -211,7 +236,7 @@ async def restore(session: taskbridge.Session, snap: dict[str, Any]) -> bool:
   )
   try:
     res = await session.exec(cmd, timeout_sec=300)
-    info = json.loads(res.get("output") or "{}")
+    info = parse_json_output(res.get("output"))
   except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
     await session.log(f"checkpoint: restore failed: {exc}")
     return False
@@ -223,9 +248,17 @@ async def restore(session: taskbridge.Session, snap: dict[str, Any]) -> bool:
 
 
 def _report_defects(rep: dict[str, Any]) -> int:
-  """Scores one auditor JSON report: hard failures weigh 10, warnings 1."""
-  score = 0 if rep.get("ok", True) else 10
-  score += len(rep.get("issues") or [])
+  """Scores one auditor JSON report: only hard failures count.
+
+  A report with ok=True carries warnings only (e.g. "formula has no cached
+  value", which openpyxl-written live formulas always trigger). Counting them
+  once rolled back a repair that correctly replaced hard-coded numbers with the
+  live formulas the task demanded. Issues count only inside a failed report.
+  """
+  if rep.get("ok", True):
+    score = 0
+  else:
+    score = 10 + len(rep.get("issues") or [])
   for member in rep.get("members") or []:
     score += _report_defects(member)
   return score
@@ -243,10 +276,9 @@ async def defect_score(
     )
     try:
       res = await session.exec(cmd, timeout_sec=180)
-      rep = json.loads(res.get("output") or "{}")
+      rep = parse_json_output(res.get("output"))
     except (taskbridge.TaskError, RuntimeError, ValueError):
-      total += 1  # unauditable output: mild penalty, not a hard failure
-      continue
+      continue  # unauditable (timeout, noise): not evidence of a regression
     total += _report_defects(rep)
   return total
 
@@ -265,7 +297,7 @@ async def list_produced(session: taskbridge.Session) -> list[dict[str, Any]]:
   )
   try:
     res = await session.exec(cmd, timeout_sec=60)
-    info = json.loads(res.get("output") or "{}")
+    info = parse_json_output(res.get("output"))
     if info.get("ok"):
       return list(info.get("produced") or [])
   except (taskbridge.TaskError, RuntimeError, ValueError):

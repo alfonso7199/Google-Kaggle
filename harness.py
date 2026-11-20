@@ -73,6 +73,8 @@ class PhaseLoop:
     self.prompt_tokens = 0
     self.last_text = ""
     self.turns = 0
+    self.next_trim_at = llm_client.TRIM_AT_TOKENS
+    self.trim_events = 0
 
   async def run(self, user_message: str) -> str:
     self.messages.append({"role": "user", "content": user_message})
@@ -218,10 +220,31 @@ class PhaseLoop:
         self.messages.append({"role": "user", "content": content_blocks})
         llm_client.evict_old_images(self.messages)
 
+      await self._maybe_trim()
       if self.prompt_tokens > self.runner.compact_at():
         await self.compact()
 
     return await self._wrap_up(f"Turn limit reached for {self.phase_name}.")
+
+  async def _maybe_trim(self) -> None:
+    """Cheap context trim before LLM compaction (see llm_client)."""
+    if not llm_client.TRIM_AT_TOKENS or self.prompt_tokens <= self.next_trim_at:
+      return
+    saved = llm_client.trim_old_context(self.messages)
+    after = self.runner.estimate_tokens(self.messages)
+    # Each trim breaks the prompt cache once; re-arm only after the context
+    # has grown again by half the threshold, so trims stay infrequent.
+    self.next_trim_at = max(
+        llm_client.TRIM_AT_TOKENS, after + llm_client.TRIM_AT_TOKENS // 2
+    )
+    if saved:
+      self.trim_events += 1
+      self.runner.trim_events = getattr(self.runner, "trim_events", 0) + 1
+      self.prompt_tokens = min(self.prompt_tokens, after)
+      await self.session.log(
+          f"[{self.phase_name}] context trim: -{saved // 4} est. tokens,"
+          f" now ~{after} (next trim at ~{self.next_trim_at})"
+      )
 
   async def _wrap_up(self, reason: str) -> str:
     self.messages.append({
@@ -320,7 +343,24 @@ class PhaseLoop:
         *self.messages[cut:],
     ]
     self.prompt_tokens = self.runner.estimate_tokens(self.messages)
+    self.next_trim_at = llm_client.TRIM_AT_TOKENS
     return True
+
+
+LEDGER_PATH = "/tmp/_pe_work/contract_ledger.md"
+CHECKER_PATH = "/tmp/_pe_work/check_constraints.py"
+
+
+async def _persist_ledger(session: taskbridge.Session, ledger: str) -> None:
+  """Writes the recon ledger to disk so it survives context trim/compaction.
+
+  /tmp is never a guarded deliverable root, so this cannot touch outputs.
+  """
+  try:
+    await session.exec("mkdir -p /tmp/_pe_work", timeout_sec=30)
+    await session.write_file(LEDGER_PATH, ledger)
+  except (taskbridge.TaskError, RuntimeError) as exc:
+    await session.log(f"could not persist ledger: {exc}")
 
 
 def _verdict(report: str) -> str:
@@ -440,6 +480,8 @@ async def solve(session: taskbridge.Session) -> str:
         + session.instruction
     )
     recon_turns = recon.turns
+    if ledger:
+      await _persist_ledger(session, ledger)
 
   # --- Phase 2: Evidence-Backed Execution & Optimization ---
   left = session.time_left()
@@ -713,6 +755,8 @@ async def _log_metrics(
       "verify_passed": passed,
       "verdicts": verdicts or [],
       "repair_rollbacks": rollbacks,
+      "context_trims": getattr(runner, "trim_events", 0),
+      "trim_at_tokens": llm_client.TRIM_AT_TOKENS,
       "phase_turns": phase_turns or {},
       "effort": {
           "recon": llm_client.RECON_EFFORT,

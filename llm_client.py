@@ -75,6 +75,14 @@ CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "145000"))
 MAX_IMAGES_IN_CONTEXT = int(os.environ.get("MAX_IMAGES_IN_CONTEXT", "3"))
 KEEP_RECENT_RESULTS = 12
+# Cheap context trim (no LLM call) that runs long before LLM compaction.
+# Every turn re-sends the whole history, so input tokens (not output) are
+# ~90 % of the bill. Old bulky tool outputs and file contents the model already
+# wrote to disk are elided; the most recent results stay verbatim. 0 disables.
+TRIM_AT_TOKENS = int(os.environ.get("TRIM_AT_TOKENS", "70000"))
+TRIM_KEEP_RECENT = int(os.environ.get("TRIM_KEEP_RECENT", "8"))
+TRIM_MAX_CHARS = 1500
+TRIM_HEAD, TRIM_TAIL = 700, 300
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
@@ -292,10 +300,13 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def evict_old_images(
     messages: list[dict[str, Any]], max_images: int = MAX_IMAGES_IN_CONTEXT
 ) -> int:
-  """Keeps only the most recent `max_images` multimodal image blocks in context.
+  """Keeps at most `max_images` multimodal image blocks in context.
 
   Replaces older image_url parts with compact text placeholders so long
-  multimodal trajectories remain Pareto cost-efficient.
+  multimodal trajectories remain Pareto cost-efficient. Every edit of an old
+  message invalidates the provider's prompt cache from that point on, so when
+  the limit is exceeded it evicts down to max_images - 1 (hysteresis): one
+  cache break every two new images instead of one per image.
   """
   locations: list[tuple[int, int, str]] = []
   for mi, msg in enumerate(messages):
@@ -307,7 +318,8 @@ def evict_old_images(
           locations.append((mi, bi, label))
   if len(locations) <= max_images:
     return 0
-  to_evict = locations[: len(locations) - max_images]
+  keep = max_images - 1 if max_images >= 2 else max_images
+  to_evict = locations[: len(locations) - keep]
   for mi, bi, label in to_evict:
     messages[mi]["content"][bi] = {
         "type": "text",
@@ -317,6 +329,64 @@ def evict_old_images(
         ),
     }
   return len(to_evict)
+
+
+def _elide(text: str, what: str) -> str:
+  cut = len(text) - TRIM_HEAD - TRIM_TAIL
+  return (
+      text[:TRIM_HEAD]
+      + f"\n[... {cut} chars of this old {what} elided to save context; re-run"
+      " the command or read the file again if you need them ...]\n"
+      + text[-TRIM_TAIL:]
+  )
+
+
+def trim_old_context(
+    messages: list[dict[str, Any]], keep_recent: int = TRIM_KEEP_RECENT
+) -> int:
+  """Elides bulky old tool outputs and tool-call payloads in place.
+
+  The last `keep_recent` tool results stay verbatim, as do system/user
+  messages (instruction, ledger, compaction notes) and assistant prose. Older
+  tool results over TRIM_MAX_CHARS keep their head and tail. Older tool-call
+  arguments over TRIM_MAX_CHARS (typically write_file contents, already on
+  disk) are replaced by a small valid JSON stub keeping short fields like the
+  path. Returns the number of characters removed.
+  """
+  tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+  if len(tool_idx) <= keep_recent:
+    return 0
+  boundary = tool_idx[-keep_recent] if keep_recent > 0 else len(messages)
+  saved = 0
+  for i in range(boundary):
+    m = messages[i]
+    if m.get("role") == "tool" and isinstance(m.get("content"), str):
+      c = m["content"]
+      if len(c) > TRIM_MAX_CHARS and "chars of this old" not in c:
+        m["content"] = _elide(c, "tool output")
+        saved += len(c) - len(m["content"])
+    elif m.get("role") == "assistant":
+      for call in m.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        args = fn.get("arguments")
+        if not isinstance(args, str) or len(args) <= TRIM_MAX_CHARS:
+          continue
+        try:
+          parsed = json.loads(args)
+        except ValueError:
+          parsed = None
+        stub: dict[str, Any] = {}
+        if isinstance(parsed, dict):
+          stub = {k: v for k, v in parsed.items()
+                  if isinstance(v, (int, float, bool))
+                  or (isinstance(v, str) and len(v) <= 300)}
+        stub["_elided"] = (
+            f"{len(args)} chars of old tool-call arguments elided to save"
+            " context (any written file is on disk; read it if needed)"
+        )
+        fn["arguments"] = json.dumps(stub)
+        saved += len(args) - len(fn["arguments"])
+  return saved
 
 
 def sanitize_wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
