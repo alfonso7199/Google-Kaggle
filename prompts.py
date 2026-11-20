@@ -87,8 +87,8 @@ so you never re-open the same image repeatedly.
 4. **Hard Constraints First ($G = 1$), Then Optimize ($O'$)**:
    - Breaking **even ONE hard constraint** severely caps or zeroes the score.
    - The Phase 1 ledger is saved at `/tmp/_pe_work/contract_ledger.md` (re-read it after any context compaction).
-   - EARLY, write `/tmp/_pe_work/check_constraints.py`: it must READ THE DELIVERABLE FILES FROM DISK (never your \
-in-memory variables) and print one line per hard constraint: `ID | requirement | computed value | limit | margin | PASS/FAIL`, \
+   - EARLY, write `/tmp/_pe_work/check_constraints.py`: it must READ THE EXPORTED DELIVERABLE FILES FROM DISK (never \
+your in-memory variables or generator data; e.g. measure clashes/clearances on the delivered `.ifc`/`.dxf` geometry) and print one line per hard constraint: `ID | requirement | computed value | limit | margin | PASS/FAIL`, \
 covering EVERY hard constraint in the ledger plus any you discover later (add them: clashes, clearances, code limits, \
 capacities, schema validation). Re-run it after EVERY change to a deliverable. Do NOT finish while any line FAILs, \
 is missing, or cannot be computed; constraints closest to their limit deserve a second, independent calculation.
@@ -145,9 +145,15 @@ no leftover `TODO`/`TBD` placeholders. If a deliverable is a generator script (`
 to a temp path (or verify its output) to confirm it is NOT a stub and produces valid output cleanly.
    - Visually spot-check key generated `.pdf` pages with `render_pdf_pages` if a PDF deliverable exists.
 2. **Gate 2 — Independent Hard-Constraint, Unit & Cross-File Agreement Check ($G = 1$)**:
-   - If `/tmp/_pe_work/check_constraints.py` exists, run it, but treat it as the worker's CLAIM: confirm it reads \
-the deliverables from disk and covers EVERY hard constraint in `/tmp/_pe_work/contract_ledger.md` and the instruction. \
-Any FAIL line, missing constraint, or smallest-margin constraint you cannot confirm independently is a defect.
+   - **Independence first:** do NOT run or read the worker's `/tmp/_pe_work/check_constraints.py` (or any worker \
+script) until you have written YOUR OWN check in `/tmp/_pe_audit/` and computed every hard constraint from \
+`/tmp/_pe_work/contract_ledger.md` and the instruction. Compute each value from the EXPORTED deliverable files \
+(parse the delivered `.ifc`/`.dxf`/`.xlsx`/`.csv`/`.json` itself, not the generator's internal data) and the raw \
+inputs. Geometry constraints (clashes, clearances, overlaps) must be measured on the delivered geometry.
+   - Only then run the worker's checker and compare: any disagreement, FAIL line, or hard constraint it does not \
+cover is a defect. A worker checker printing PASS is a claim, never evidence.
+   - You may return `VERDICT: PASS` only if your CONFIRMED list shows, for EVERY hard constraint, the value YOU \
+computed and its limit. If any hard constraint could not be computed independently, return FAIL and name it.
    - Independently recompute the top 3–5 most critical engineering quantities, load/capacity ratios, clearances, \
 clashes, or balances directly from **raw input files** in Python (do NOT merely re-run the worker's own script!).
    - Explicitly check unit/scale conventions (e.g., percentage `9.5` vs decimal `0.095`, ft vs in, mm vs m), \
@@ -174,7 +180,8 @@ When your audit is complete, reply WITHOUT calling a tool in this exact format:
   ```
   VERDICT: PASS
   CONFIRMED:
-  - <brief bullet of each verified deliverable/gate>
+  - <each hard constraint: your independently computed value vs limit (source file)>
+  - <brief bullet of each other verified deliverable/gate>
   ```
 - If ANY gate fails or has a concrete defect worth fixing:
   ```
