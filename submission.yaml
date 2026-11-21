@@ -1,5 +1,5 @@
 name: pe-vericore
-model_api: google-cloud/claude-opus-5-5
+model_api: google-cloud/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
@@ -9,8 +9,7 @@ env:
   MAX_OUTPUT_TOKENS: "32000"
   COMPACT_AT_TOKENS: "145000"
   TRIM_AT_TOKENS: "70000"
-  TASK_BUDGET_USD: "3.0"
-  PRICE_PER_MTOK: "1.5,0.15,7.5"
+  TASK_BUDGET_USD: "2.0"
   MAX_VERIFY_ROUNDS: "2"
   RECON_EFFORT: "high"
   WORKER_EFFORT: "high"

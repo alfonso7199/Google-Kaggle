@@ -88,11 +88,32 @@ TRIM_MAX_CHARS = 1500
 TRIM_MIN_TURNS = int(os.environ.get("TRIM_MIN_TURNS", "10"))
 # Per-task spend ceiling in USD (0 = off). Phases wrap up when they reach their
 # share of it. PRICE_PER_MTOK = "input,cached_input,output" USD per 1M tokens;
-# the default is Gemini 3.8 Flash at the standard rate the GCP bill showed.
+# without it the price comes from MODEL_PRICES (GCP bill / SKU table, Nov 2026;
+# cache priced as full input where the SKU lists no cache rate), so one yaml
+# works for every model. Unknown models fall back to the most expensive known
+# rate (the cap then stops early rather than late).
 TASK_BUDGET_USD = float(os.environ.get("TASK_BUDGET_USD", "0") or 0)
-PRICE_PER_MTOK = tuple(
-    float(x) for x in os.environ.get("PRICE_PER_MTOK", "1.5,0.15,7.5").split(",")
-)
+MODEL_PRICES = {
+    "gemini-3.8-flash": (1.5, 0.15, 7.5),
+    "gemini-4-argon": (3.9, 0.2, 19.5),
+    "gemma-4-26b": (0.15, 0.15, 0.6),
+    "gpt-oss-120b": (0.09, 0.09, 0.36),
+    "glm-5.2": (1.4, 1.4, 4.4),
+}
+
+
+def _price_per_mtok() -> tuple[float, ...]:
+  env = os.environ.get("PRICE_PER_MTOK", "").strip()
+  if env:
+    return tuple(float(x) for x in env.split(","))
+  name = MODEL.lower()
+  for key, price in MODEL_PRICES.items():
+    if key in name:
+      return price
+  return max(MODEL_PRICES.values(), key=lambda p: p[0] + p[2])
+
+
+PRICE_PER_MTOK = _price_per_mtok()
 TRIM_HEAD, TRIM_TAIL = 700, 300
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
