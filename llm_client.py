@@ -82,6 +82,17 @@ KEEP_RECENT_RESULTS = 12
 TRIM_AT_TOKENS = int(os.environ.get("TRIM_AT_TOKENS", "70000"))
 TRIM_KEEP_RECENT = int(os.environ.get("TRIM_KEEP_RECENT", "8"))
 TRIM_MAX_CHARS = 1500
+# Minimum turns between trims: each trim breaks the prompt cache once. (A
+# token-estimate re-arm was tried first; Gemini thought signatures inflate
+# estimate_tokens, which pushed the next trim to ~370k and disabled it.)
+TRIM_MIN_TURNS = int(os.environ.get("TRIM_MIN_TURNS", "10"))
+# Per-task spend ceiling in USD (0 = off). Phases wrap up when they reach their
+# share of it. PRICE_PER_MTOK = "input,cached_input,output" USD per 1M tokens;
+# the default is Gemini 3.8 Flash at the standard rate the GCP bill showed.
+TASK_BUDGET_USD = float(os.environ.get("TASK_BUDGET_USD", "0") or 0)
+PRICE_PER_MTOK = tuple(
+    float(x) for x in os.environ.get("PRICE_PER_MTOK", "1.5,0.15,7.5").split(",")
+)
 TRIM_HEAD, TRIM_TAIL = 700, 300
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
@@ -643,6 +654,13 @@ class LLMRunner:
     self.total_output_tokens = 0
     self.total_cache_read_tokens = 0
     self.calls = 0
+
+  def spent_usd(self) -> float:
+    """Estimated spend so far, from provider-reported usage."""
+    p_in, p_cache, p_out = (list(PRICE_PER_MTOK) + [0.0, 0.0, 0.0])[:3]
+    uncached = max(0, self.total_input_tokens - self.total_cache_read_tokens)
+    return (uncached * p_in + self.total_cache_read_tokens * p_cache
+            + self.total_output_tokens * p_out) / 1e6
 
   def set_effort(self, level: str | None) -> None:
     """Selects the reasoning effort for the next calls (per harness phase).

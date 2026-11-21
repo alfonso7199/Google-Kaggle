@@ -38,6 +38,9 @@ WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "400"))
 VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "45"))
 REPAIR_MAX_TURNS = int(os.environ.get("REPAIR_MAX_TURNS", "80"))
 LOW_TURNS_WARN = 25
+# Cumulative shares of TASK_BUDGET_USD at which each phase must wrap up.
+BUDGET_SHARE = {"recon": 0.10, "worker": 0.70, "verify_start": 0.80,
+                "verify": 0.90, "repair": 1.00}
 
 
 class PhaseLoop:
@@ -56,6 +59,7 @@ class PhaseLoop:
       max_turns: int = 200,
       update_final_message: bool = False,
       effort: str | None = None,
+      budget_usd: float = 0.0,
   ) -> None:
     self.session = session
     self.runner = runner
@@ -73,8 +77,9 @@ class PhaseLoop:
     self.prompt_tokens = 0
     self.last_text = ""
     self.turns = 0
-    self.next_trim_at = llm_client.TRIM_AT_TOKENS
+    self.last_trim_turn = -10**9
     self.trim_events = 0
+    self.budget_usd = budget_usd  # absolute task-spend ceiling for this phase
 
   async def run(self, user_message: str) -> str:
     self.messages.append({"role": "user", "content": user_message})
@@ -102,6 +107,11 @@ class PhaseLoop:
       if left is not None and left <= self.reserve_sec:
         return await self._wrap_up(
             f"Time budget for {self.phase_name} is reached."
+        )
+
+      if self.budget_usd and self.runner.spent_usd() >= self.budget_usd:
+        return await self._wrap_up(
+            f"The cost budget for {self.phase_name} is reached."
         )
 
       try:
@@ -188,12 +198,18 @@ class PhaseLoop:
           status_parts.append(
               f"~{phase_left}m phase left | ~{total_left}m total left"
           )
+        low_budget = False
+        if self.budget_usd:
+          used = self.runner.spent_usd() / self.budget_usd
+          status_parts.append(f"cost budget {100 * used:.0f}% used")
+          low_budget = used >= 0.8
         note = f"\n[{self.phase_name}: {' | '.join(status_parts)}]"
         if (
             not self.read_only
             and (
                 turns_left <= LOW_TURNS_WARN
                 or (phase_left is not None and phase_left <= 15)
+                or low_budget
             )
         ):
           note += (
@@ -228,22 +244,24 @@ class PhaseLoop:
 
   async def _maybe_trim(self) -> None:
     """Cheap context trim before LLM compaction (see llm_client)."""
-    if not llm_client.TRIM_AT_TOKENS or self.prompt_tokens <= self.next_trim_at:
+    # prompt_tokens is the provider-reported size of the last request.
+    if (
+        not llm_client.TRIM_AT_TOKENS
+        or self.prompt_tokens <= llm_client.TRIM_AT_TOKENS
+        or self.turns - self.last_trim_turn < llm_client.TRIM_MIN_TURNS
+    ):
       return
     saved = llm_client.trim_old_context(self.messages)
-    after = self.runner.estimate_tokens(self.messages)
-    # Each trim breaks the prompt cache once; re-arm only after the context
-    # has grown again by half the threshold, so trims stay infrequent.
-    self.next_trim_at = max(
-        llm_client.TRIM_AT_TOKENS, after + llm_client.TRIM_AT_TOKENS // 2
-    )
+    self.last_trim_turn = self.turns
     if saved:
+      after = max(0, self.prompt_tokens - saved // 4)
       self.trim_events += 1
       self.runner.trim_events = getattr(self.runner, "trim_events", 0) + 1
-      self.prompt_tokens = min(self.prompt_tokens, after)
+      self.prompt_tokens = after
       await self.session.log(
           f"[{self.phase_name}] context trim: -{saved // 4} est. tokens,"
-          f" now ~{after} (next trim at ~{self.next_trim_at})"
+          f" now ~{after} (next trim no sooner than turn"
+          f" {self.turns + llm_client.TRIM_MIN_TURNS})"
       )
 
   async def _wrap_up(self, reason: str) -> str:
@@ -343,7 +361,6 @@ class PhaseLoop:
         *self.messages[cut:],
     ]
     self.prompt_tokens = self.runner.estimate_tokens(self.messages)
-    self.next_trim_at = llm_client.TRIM_AT_TOKENS
     return True
 
 
@@ -432,6 +449,7 @@ async def solve(session: taskbridge.Session) -> str:
         max_turns=DIRECT_MAX_TURNS,
         update_final_message=True,
         effort=llm_client.WORKER_EFFORT,
+        budget_usd=llm_client.TASK_BUDGET_USD,
     )
     ans = await direct.run(session.instruction)
     await _log_metrics(
@@ -473,6 +491,7 @@ async def solve(session: taskbridge.Session) -> str:
         max_turns=RECON_MAX_TURNS,
         update_final_message=False,
         effort=llm_client.RECON_EFFORT,
+        budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["recon"],
     )
     ledger = await recon.run(
         "Inspect the workspace and any MCP apps, then produce the Engineering"
@@ -520,6 +539,7 @@ async def solve(session: taskbridge.Session) -> str:
       max_turns=WORKER_MAX_TURNS,
       update_final_message=True,
       effort=llm_client.WORKER_EFFORT,
+      budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["worker"],
   )
   if ledger:
     worker_prompt = (
@@ -557,6 +577,14 @@ async def solve(session: taskbridge.Session) -> str:
       )
       break
 
+    if llm_client.TASK_BUDGET_USD and runner.spent_usd() >= (
+        llm_client.TASK_BUDGET_USD * BUDGET_SHARE["verify_start"]
+    ):
+      await session.log(
+          f"Skipping verify round {round_idx}: cost budget"
+          f" ${runner.spent_usd():.2f}/${llm_client.TASK_BUDGET_USD:.2f} used"
+      )
+      break
     verify_rounds = round_idx
     verify_window = (
         900.0
@@ -595,6 +623,7 @@ async def solve(session: taskbridge.Session) -> str:
         max_turns=VERIFY_MAX_TURNS,
         update_final_message=False,
         effort=llm_client.VERIFY_EFFORT,
+        budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["verify"],
     )
     verify_prompt = (
         "### Original Task Instruction (Verbatim)\n"
@@ -666,6 +695,7 @@ async def solve(session: taskbridge.Session) -> str:
     mcp_calls_before = len(registry.mcp_action_log)
     turns_before_repair = worker.turns
     worker.phase_name = f"phase4-repair-{round_idx}"
+    worker.budget_usd = llm_client.TASK_BUDGET_USD * BUDGET_SHARE["repair"]
     worker_summary = await worker.continue_with(
         prompts.REPAIR_PROMPT.format(verifier_report=report),
         reserve_sec=repair_reserve,
@@ -757,6 +787,8 @@ async def _log_metrics(
       "repair_rollbacks": rollbacks,
       "context_trims": getattr(runner, "trim_events", 0),
       "trim_at_tokens": llm_client.TRIM_AT_TOKENS,
+      "est_cost_usd": round(runner.spent_usd(), 3),
+      "task_budget_usd": llm_client.TASK_BUDGET_USD,
       "phase_turns": phase_turns or {},
       "effort": {
           "recon": llm_client.RECON_EFFORT,
