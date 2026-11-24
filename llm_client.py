@@ -95,6 +95,9 @@ TRIM_MIN_TURNS = int(os.environ.get("TRIM_MIN_TURNS", "10"))
 TASK_BUDGET_USD = float(os.environ.get("TASK_BUDGET_USD", "0") or 0)
 MODEL_PRICES = {
     "gemini-3.8-flash": (1.5, 0.15, 7.5),
+    "gemini-4-hydrogen": (1.5, 0.075, 7.5),
+    "gemini-4-neon": (3.0, 0.15, 15.0),
+    "gemini-4-carbon": (4.0, 0.2, 20.0),
     "gemini-4-argon": (3.9, 0.2, 19.5),
     "gemma-4-26b": (0.15, 0.15, 0.6),
     "gpt-oss-120b": (0.09, 0.09, 0.36),
