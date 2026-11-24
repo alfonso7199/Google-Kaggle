@@ -44,7 +44,13 @@ safety factors, schema/runtime limits, constraint-register precision rules, etc.
 are satisfied (cost, route length, lifecycle NPV, weight, etc.).
    - **D. Verification Examples / Reference Checks in Corpus**: Any worked example or analytical check \
 in the project files that the solver should reproduce FIRST.
-   - **E. Critical Input Sources & Execution Plan**: Concrete ordered steps for Phase 2, noting which \
+   - **E. Discrepancies & Unmet Conditions (highest-value findings)**: Cross-check the records against EACH OTHER, \
+not just against the instruction. List every inconsistency you find: values/elevations/limits that differ between \
+documents, revision numbers or dates that do not match what another document cites, a test/report/approval whose \
+basis does not match what was actually built or placed (different source, material, location, revision, date), \
+approvals granted SUBJECT TO conditions with no record that the condition was met, items still open, and records \
+routed to or issued by the wrong party. For each: the documents involved (with exact values) and why it matters.
+   - **F. Critical Input Sources & Execution Plan**: Concrete ordered steps for Phase 2, noting which \
 drawings/PDFs must be visually inspected with `view_image` / `render_pdf_pages` (+ `crop_box` zoom).
 
 You have about {phase_minutes} minutes for Phase 1. Stay read-only and return the complete Ledger.
@@ -94,18 +100,26 @@ capacities, schema validation). Re-run it after EVERY change to a deliverable. D
 is missing, or cannot be computed; constraints closest to their limit deserve a second, independent calculation.
    - Once 100% compliant, do NOT stop at a naive unoptimized baseline — systematically optimize cost, length, \
 or efficiency in Python while preserving 100% hard-constraint compliance.
-5. **Respect Document Precedence, Propagate Addenda & Verify Register Precision**:
+5. **Report Every Discrepancy & Do Not Over-Claim**:
+   - State EVERY discrepancy and unmet condition from ledger section E (plus any you find) explicitly in the \
+deliverable, with the conflicting values/documents and the consequence for the determination. Reviewers grade \
+these findings far above formatting.
+   - Before relying on any input (test report, calculation, approval, capacity figure), confirm it applies to \
+what is actually being assessed (same source/material/location/revision/date and still current). If it does not \
+or cannot be confirmed, do NOT compute a definitive answer on it: say it is invalid or unconfirmed, withhold or \
+condition the disposition, and name exactly what new data/action is required and by whom.
+6. **Respect Document Precedence, Propagate Addenda & Verify Register Precision**:
    - Never cite superseded revisions, drafts, or neighboring-building studies as governing requirements.
    - Whenever you uncover a correction, addendum, field finding, or conflict resolution in the corpus, \
 IMMEDIATELY propagate it into BOTH the calculations/deliverables AND the constraint register/report.
    - If delivering a constraint register / compliance matrix, ALWAYS run `audit_citations(register_path, corpus_dir)` \
 and fix every `MISSING_DOC`, `POTENTIALLY_SUPERSEDED`, or `CLAUSE_NOT_FOUND` row until precision is >= 0.90!
-6. **Early Complete Deliverable Checkpoint (Replace Stubs Early!)**:
+7. **Early Complete Deliverable Checkpoint (Replace Stubs Early!)**:
    - Write a first COMPLETE, valid version of every required deliverable at its EXACT required output path \
 well before half your turns/time are spent (replacing any template/stub file on disk, never leaving work \
 stranded in `/tmp/_pe_work/`), then refine and optimize it in place. Never risk running out of turns with \
 missing or stub output files!
-7. **Real, Validated Deliverable Formats (CRITICAL EXCEL FORMULA RULE)**:
+8. **Real, Validated Deliverable Formats (CRITICAL EXCEL FORMULA RULE)**:
    - Build `.xlsx`, `.docx`, `.pdf`, `.dxf`, `.ifc`, `.zip` with proper Python libraries.
    - **CRITICAL `.xlsx` RULE**: `openpyxl` does NOT compute cached values for formulas! If you put formulas \
 in `.xlsx`, either recalculate the workbook with `libreoffice --headless --convert-to xlsx` (when installed) \
@@ -115,7 +129,7 @@ that there are ZERO `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`NaN` errors AND no unc
 (or LibreOffice-rendered `.docx`) pages via `render_pdf_pages`!
    - If the task asks for MCP app actions (emails, tracker updates, work packages), execute them AND confirm \
 their persisted state via read calls.
-8. **Clean Shutdown & Executive Summary**:
+9. **Clean Shutdown & Executive Summary**:
    - Stop any background processes you started. Leave deliverable folders spotless.
    - Reply WITHOUT calling a tool with a thorough executive engineering summary listing every deliverable \
 path, key quantitative determinations, governing criteria, document conflict resolutions, and MCP actions.
@@ -163,6 +177,10 @@ sign conventions, and cross-file numerical agreement between calculations, sched
 `audit_citations(register_path, corpus_dir)`! Flag ANY `MISSING_DOC`, `POTENTIALLY_SUPERSEDED`, or \
 `CLAUSE_NOT_FOUND` rows or estimated precision < 0.85.
    - Also check via `search_corpus` that no superseded revision or wrong-building study was mistakenly used.
+   - **Discrepancy coverage:** every item in ledger section E (Discrepancies & Unmet Conditions) must be stated in \
+the deliverable with its consequence. Spot-check 2–3 inputs the deliverable relies on: does each really apply to \
+what was built/placed/assessed (source, material, location, revision, date)? A definitive figure or approval \
+built on an inapplicable or unconfirmed input is a [CRITICAL-GATE] defect.
 4. **Gate 4 — Optimization & Completeness Check ($O'$)**:
    - Confirm every sub-requirement, scenario, case, and question in the instruction is answered.
    - If this is an optimization task (cost, route length, weight), verify the design was genuinely optimized \

@@ -39,7 +39,9 @@ VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "45"))
 REPAIR_MAX_TURNS = int(os.environ.get("REPAIR_MAX_TURNS", "80"))
 LOW_TURNS_WARN = 25
 # Cumulative shares of TASK_BUDGET_USD at which each phase must wrap up.
-BUDGET_SHARE = {"recon": 0.10, "worker": 0.70, "verify_start": 0.80,
+# Worker stops at 0.60 (not 0.70): its last call plus the wrap-up overshoot by
+# ~0.10-0.15, which skipped Verify in 2 of 3 short calibration tasks.
+BUDGET_SHARE = {"recon": 0.10, "worker": 0.60, "verify_start": 0.80,
                 "verify": 0.90, "repair": 1.00}
 
 
