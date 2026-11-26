@@ -1,5 +1,6 @@
 name: pe-vericore
-model_api: google-cloud/gemini-3.8-flash
+model_base_url: https://integrate.api.nvidia.com/v1
+model_api: openai-compatible/nvidia/nemotron-3.5-super-vl-120b-a12b
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
@@ -9,7 +10,7 @@ env:
   MAX_OUTPUT_TOKENS: "32000"
   COMPACT_AT_TOKENS: "145000"
   TRIM_AT_TOKENS: "70000"
-  TASK_BUDGET_USD: "2.0"
+  TASK_BUDGET_USD: "0"
   MAX_VERIFY_ROUNDS: "2"
   RECON_EFFORT: "high"
   WORKER_EFFORT: "high"

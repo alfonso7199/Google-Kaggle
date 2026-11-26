@@ -38,7 +38,7 @@ The full analysis (ablations, failure analysis, cross-model results and score vs
 | Variable | Value | Meaning |
 |---|---|---|
 | `HARNESS_MODE` | `full` | also `direct`, `no-recon`, `no-verify`, `no-vision` for ablations |
-| `TASK_BUDGET_USD` | `2.0` | per-task spend cap (0 = off) |
+| `TASK_BUDGET_USD` | `0` | per-task spend cap (0 = off). The first dev run used `2.0`; see *Known limitation*. |
 | `TRIM_AT_TOKENS` | `70000` | context size that triggers the cheap trim |
 | `COMPACT_AT_TOKENS` | `145000` | LLM summary compaction threshold |
 | `MAX_VERIFY_ROUNDS` | `2` | verify/repair rounds |
@@ -47,7 +47,7 @@ The full analysis (ablations, failure analysis, cross-model results and score vs
 
 ## Known limitation
 
-At `TASK_BUDGET_USD=2.0`, 11 of 15 file-producing dev tasks were cut before writing any deliverable. The cap is phase-based, not deliverable-aware.
+At `TASK_BUDGET_USD=2.0`, 11 of 15 file-producing dev tasks were cut before writing any deliverable, because the cap is phase-based, not deliverable-aware. The cap is now off by default; turn limits and the 6-hour task timeout still bound each run.
 
 ## Running locally
 
