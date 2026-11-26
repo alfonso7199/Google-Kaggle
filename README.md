@@ -1,16 +1,63 @@
-# PE-Vericore — Multi-Phase Multimodal Code-Gated Agent Harness for PLE
+# PE-Vericore
 
-An autonomous, model-agnostic agent harness for **Physical-Engineering's Last Exam (PLE)** built around five generalizable engineering principles:
+A model-agnostic agent harness for **Physical-Engineering's Last Exam (PLE)**. Four phases (Recon → Execute → independent Verify → checkpointed Repair) share one model. Around them sit deterministic deliverable auditors, a runtime vision probe and a per-task USD budget controller.
 
-1. **Multimodal Visual Drawing & PDF Inspection (`view_image`, `render_pdf_pages`)**: Native drawing-sheet and PDF page rendering inside the serve container (`Pillow` + `pypdfium2`) with normalized `crop_box` zooming for CAD callouts, schedules, title blocks, and redlines, paired with automatic **LRU image eviction** (`MAX_IMAGES_IN_CONTEXT`) to keep long trajectories Pareto cost-efficient.
-2. **Deterministic Hard-Gate Auditors (`audit_deliverable`, `audit_citations`, `search_corpus`)**:
-   - `audit_deliverable`: checks `.zip` CRC and recursively audits inner `.xlsx` (flagging `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`NaN` **and** uncached formulas whose `data_only=True` value is `None`), `.docx`/`.pdf` readability and placeholders, `.dxf` layers/extents, `.ifc` schema + `express_rules=True`, and `.py` syntax.
-   - `audit_citations`: verifies every row of a constraint register against the raw project corpus, flagging missing files, potentially superseded revisions, and unverified clauses to protect the precision threshold.
-   - `search_corpus`: fast multi-format regex/keyword search across `.pdf`, `.docx`, `.xlsx`, `.csv`, `.eml`, `.sec`, `.md`, and `.txt`.
-3. **Categorized MCP Enterprise App Explorer**: Groups large task MCP catalogs (up to ~500 KB) by application prefix and logs all MCP calls for downstream verification.
-4. **4-Phase Engineering State Machine (`Recon -> Execute -> Independent Adversarial Verify -> Targeted Repair`)**:
-   - Configurable via `HARNESS_MODE` (`full` | `no-verify` | `no-recon` | `no-vision` | `direct`) for controlled ablations and efficiency/scaling curves.
-5. **Cross-Model Reliability & Cost Discipline**: Streaming completions, Claude prompt caching + signed `thinking_blocks`, Gemini `extra_content` thought signatures, Responses API fallback, automatic `HTTP 400` / context-overflow remediation, structured JSON metrics logging, and clean deadline `cancel` handling.
+- **Declared model:** `google-cloud/gemini-3.8-flash` (`submission.yaml`)
+- **Dev-set artifacts:** `artifacts/`, exported unmodified by `eval/run.py` from this harness. `kit artifacts` reports 17 usable, 11 empty and 1 missing.
+- **Local dev score:** 0.125 mean over 29 tasks (0.216 on rubric tasks), $58.96 total agent cost.
+- **Judge:** local dev scores used `gemini-3.8-flash-judge` (`JUDGE_MODEL`), not the official Claude Opus 5.5 judge.
+
+The full analysis (ablations, failure analysis, cross-model results and score vs. cost) is in the Kaggle Writeup.
+
+## How it works
+
+| Phase | What it does | Budget share (cumulative stop) |
+|---|---|---|
+| 1. Recon (read-only) | Maps the workspace and MCP apps. Writes `/tmp/_pe_work/contract_ledger.md`: deliverables, hard constraints, objective, worked examples, cross-document discrepancies and unmet conditions. | 10% |
+| 2. Execute | Builds deliverables with Python and writes `check_constraints.py` over the exported files. Runs `audit_deliverable` / `audit_citations`. | 60% |
+| 3. Verify (fresh context) | Writes its own checker before reading the worker's, audits the files on disk, checks discrepancy coverage, returns `VERDICT: PASS/FAIL`. | starts if < 80%, stops at 90% |
+| 4. Repair | Resumes the worker with the defect list after a file snapshot. Rolls back only if a deliverable goes from valid to invalid. | 100% |
+
+**Runtime control** (`llm_client.py`):
+- `probe_vision()` shows a 3-colour image and disables image tools on models that cannot see it.
+- MCP tool-schema sanitising for Gemini.
+- Reasoning-effort clamping with fallback on 400/500.
+- Cache-friendly context trimming (`TRIM_AT_TOKENS`, `TRIM_MIN_TURNS`) and image eviction with hysteresis.
+- `TASK_BUDGET_USD`, priced per model by `MODEL_PRICES`.
+
+**Tools** (`tools.py`, `auditor.py`, `checkpoint.py`):
+- `bash`, `read_file`, `write_file`, `edit_file`.
+- `search_corpus` (PDF/DOCX/XLSX/CSV/EML/MD/TXT).
+- `view_image` / `render_pdf_pages` with `crop_box` zoom.
+- `audit_deliverable` (ZIP/XLSX/DOCX/PDF/DXF/IFC/PY) and `audit_citations`.
+- MCP app tools.
+- Tar snapshot and restore around Repair.
+
+## Configuration (`submission.yaml` → `env`)
+
+| Variable | Value | Meaning |
+|---|---|---|
+| `HARNESS_MODE` | `full` | also `direct`, `no-recon`, `no-verify`, `no-vision` for ablations |
+| `TASK_BUDGET_USD` | `2.0` | per-task spend cap (0 = off) |
+| `TRIM_AT_TOKENS` | `70000` | context size that triggers the cheap trim |
+| `COMPACT_AT_TOKENS` | `145000` | LLM summary compaction threshold |
+| `MAX_VERIFY_ROUNDS` | `2` | verify/repair rounds |
+| `RECON_EFFORT` / `WORKER_EFFORT` / `VERIFY_EFFORT` | `high` | reasoning effort per phase |
+| `MAX_IMAGES_IN_CONTEXT` / `IMAGE_MAX_DIM` | `3` / `1600` | image context limits |
+
+## Known limitation
+
+At `TASK_BUDGET_USD=2.0`, 11 of 15 file-producing dev tasks were cut before writing any deliverable. The cap is phase-based, not deliverable-aware.
+
+## Running locally
+
+Use the official kit ([google-research/ple](https://github.com/google-research/ple)) with `MODEL_PROXY_URL` / `MODEL_PROXY_KEY`, and set `JUDGE_MODEL` for rubric tasks:
+
+```bash
+uv run python -m kit check ../pe-vericore
+uv run python eval/run.py ../pe-vericore
+uv run python -m kit artifacts ../pe-vericore
+```
 
 ## License
 
