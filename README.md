@@ -3,8 +3,8 @@
 A model-agnostic agent harness for **Physical-Engineering's Last Exam (PLE)**. Four phases (Recon → Execute → independent Verify → checkpointed Repair) share one model. Around them sit deterministic deliverable auditors, a runtime vision probe and a per-task USD budget controller.
 
 - **Declared model:** `google-cloud/gemini-3.8-flash` (`submission.yaml`)
-- **Dev-set artifacts:** `artifacts/`, exported unmodified by `eval/run.py` from this harness. `kit artifacts` reports 17 usable, 11 empty and 1 missing.
-- **Local dev score:** 0.125 mean over 29 tasks (0.216 on rubric tasks), $58.96 total agent cost.
+- **Dev-set artifacts:** `artifacts/`, exported unmodified by `eval/run.py` from commit `91c0c7e` of this harness (`manifest.json` records it by its original id, `03d15fb`; only the commit author and message changed). They were generated with `nvidia/nemotron-3.5-super-vl-120b-a12b` on the free NVIDIA Build API (an open-weight model of our own, allowed for local runs). `model_api` was then switched back to the declared model. `kit artifacts` reports 29 of 29 tasks usable.
+- **Local dev score (Nemotron, no budget cap):** 0.231 mean over 29 tasks: 0.359 on the 14 rubric tasks, 0.111 on the 15 checks tasks. An earlier Flash run with `TASK_BUDGET_USD=2.0` scored 0.125.
 - **Judge:** local dev scores used `gemini-3.8-flash-judge` (`JUDGE_MODEL`), not the official Claude Opus 5.5 judge.
 
 The full analysis (ablations, failure analysis, cross-model results and score vs. cost) is in the Kaggle Writeup.
@@ -47,7 +47,7 @@ The full analysis (ablations, failure analysis, cross-model results and score vs
 
 ## Known limitation
 
-At `TASK_BUDGET_USD=2.0`, 11 of 15 file-producing dev tasks were cut before writing any deliverable, because the cap is phase-based, not deliverable-aware. The cap is now off by default; turn limits and the 6-hour task timeout still bound each run.
+At `TASK_BUDGET_USD=2.0`, 11 of 15 file-producing dev tasks were cut before writing any deliverable, because the cap is phase-based, not deliverable-aware. The cap is now off by default; turn limits and the 6-hour task timeout still bound each run. With the cap off, the Nemotron run wrote deliverables on all 29 tasks, but checks tasks took up to 2.5 hours each.
 
 ## Running locally
 
