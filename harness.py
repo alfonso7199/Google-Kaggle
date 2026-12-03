@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import checkpoint
+import gates
 import llm_client
 import prompts
 import taskbridge
@@ -38,11 +40,57 @@ WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "400"))
 VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "45"))
 REPAIR_MAX_TURNS = int(os.environ.get("REPAIR_MAX_TURNS", "80"))
 LOW_TURNS_WARN = 25
+# v6: deterministic gates (gates.py) run before every verify round and after
+# every repair; "off" restores v5 behaviour for ablations.
+HARNESS_GATES = os.environ.get("HARNESS_GATES", "on").strip().lower() != "off"
+# "resume": repair continues the worker's conversation (v5); "fresh": a new
+# repair agent with only the files, ledger and defect lists; default: resume
+# in round 1, fresh from round 2 on.
+REPAIR_MODE = os.environ.get("REPAIR_MODE", "resume-then-fresh").strip().lower()
 # Cumulative shares of TASK_BUDGET_USD at which each phase must wrap up.
 # Worker stops at 0.60 (not 0.70): its last call plus the wrap-up overshoot by
 # ~0.10-0.15, which skipped Verify in 2 of 3 short calibration tasks.
 BUDGET_SHARE = {"recon": 0.10, "worker": 0.60, "verify_start": 0.80,
                 "verify": 0.90, "repair": 1.00}
+# Phases that ended early because the model endpoint failed past all retries.
+MODEL_FAILED_PHASES: list[str] = []
+# Replies without a tool call that only announced the next action, which the
+# harness sent back to the model instead of ending the phase.
+INTENT_NUDGES_MAX = 10  # per phase; consecutive ones are capped at 2
+INTENT_NUDGES: list[str] = []
+# Replies that spent the whole output limit on hidden reasoning and returned no
+# text and no tool call. They used to count as empty replies: three in a row
+# (about 12 minutes of 32k-token streams) ended Phase 2 with no deliverable in
+# the v6 site-model and data-hall runs. Each one now gets its own nudge, up to
+# RUNAWAY_NUDGES_MAX in a row, and steps the phase's reasoning effort down.
+RUNAWAY_NUDGES_MAX = 4
+RUNAWAYS: list[str] = []
+EFFORT_STEP_DOWN = {"max": "high", "xhigh": "high", "high": "medium",
+                    "medium": "low"}
+RUNAWAY_TAIL_CHARS = 1200
+
+# A reply with no tool call ends a phase. Some models end a reply by announcing
+# their next action ("Let me run the checker:") and never call the tool, which
+# ended Phase 2 after 9-20 turns with no deliverable in both v6 site-model runs.
+_INTENT_RE = re.compile(
+    r"^(?:(?:ok(?:ay)?|now|next|first|then|so|great|good)[,.!]?\s+)*"
+    r"(?:let me(?!\s+know)|let's|let us|i'll|i will|i am going to|i'm going to"
+    r"|i need to|i now need to|we need to|we'll|now i)\b",
+    re.I,
+)
+
+
+def announces_next_step(text: str) -> bool:
+  """True when the reply's last sentence announces an action it did not take."""
+  lines = [
+      line.strip().strip("*#>_`-").strip()
+      for line in (text or "").strip().splitlines()
+  ]
+  lines = [line for line in lines if line]
+  if not lines:
+    return False
+  sentences = [s for s in re.split(r"(?<=[.!?:])\s+", lines[-1]) if s]
+  return bool(sentences) and bool(_INTENT_RE.match(sentences[-1]))
 
 
 class PhaseLoop:
@@ -62,7 +110,14 @@ class PhaseLoop:
       update_final_message: bool = False,
       effort: str | None = None,
       budget_usd: float = 0.0,
+      finish_check: Callable[[], Awaitable[str | None]] | None = None,
   ) -> None:
+    # finish_check: called once, when the phase would first end on a reply
+    # without a tool call; a returned message is sent back instead of ending.
+    self.finish_check = finish_check
+    self.finish_checked = False
+    self.intent_nudges = 0
+    self.runaways = 0  # consecutive output-limit replies with nothing visible
     self.session = session
     self.runner = runner
     self.registry = registry
@@ -82,6 +137,7 @@ class PhaseLoop:
     self.last_trim_turn = -10**9
     self.trim_events = 0
     self.budget_usd = budget_usd  # absolute task-spend ceiling for this phase
+    self.model_failed = False  # phase ended early: endpoint failed past retries
 
   async def run(self, user_message: str) -> str:
     self.messages.append({"role": "user", "content": user_message})
@@ -131,6 +187,17 @@ class PhaseLoop:
         return await self._wrap_up(
             f"Time limit reached during {self.phase_name}."
         )
+      except llm_client.MODEL_ERRORS as exc:
+        # The endpoint kept failing after every retry (e.g. a long 429 storm).
+        # End this phase with what is on disk instead of aborting the run, so
+        # the deterministic gates, verification and repair still get a turn.
+        await self.session.log(
+            f"[{self.phase_name}] model endpoint still failing after retries"
+            f" ({type(exc).__name__}: {str(exc)[:200]}); ending this phase"
+        )
+        self.model_failed = True
+        MODEL_FAILED_PHASES.append(self.phase_name)
+        return self.last_text or self.session.final_message
 
       arguments = [
           llm_client.parse_arguments(call) for call in reply.calls.values()
@@ -155,19 +222,42 @@ class PhaseLoop:
               ),
           })
           continue
-        if llm_client.visible(reply.text) or nudges >= 2:
-          return text or self.last_text
-        nudges += 1
-        self.messages.append({
-            "role": "user",
-            "content": (
-                f"Continue {self.phase_name}; when complete, reply with your"
-                " structured summary without calling a tool."
-            ),
-        })
-        continue
+        reply_text = llm_client.visible(reply.text)
+        if (
+            not reply_text
+            and reply.finish == "length"
+            and self.runaways < RUNAWAY_NUDGES_MAX
+        ):
+          self.messages.append(
+              {"role": "user", "content": await self._runaway_nudge(reply)}
+          )
+          continue
+        if not reply_text and nudges < 2:
+          nudges += 1
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply had no text and no tool call. Continue"
+                  f" {self.phase_name} with tool calls; when it is complete,"
+                  " reply with your structured summary without calling a tool."
+              ),
+          })
+          continue
+        # The phase would end here: check once that it is really done.
+        nudge = await self._finish_nudge(reply_text, allow_intent=nudges < 2)
+        if nudge:
+          nudges += 1
+          self.messages.append({"role": "user", "content": nudge})
+          continue
+        if not reply_text:
+          await self.session.log(
+              f"[{self.phase_name}] ending after {nudges + 1} replies in a row"
+              " with no text and no tool call"
+          )
+        return text or self.last_text
 
       nudges, head = 0, ""
+      self.runaways = 0
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.registry.run_tool(
@@ -265,6 +355,70 @@ class PhaseLoop:
           f" now ~{after} (next trim no sooner than turn"
           f" {self.turns + llm_client.TRIM_MIN_TURNS})"
       )
+
+  async def _runaway_nudge(self, reply: llm_client.Reply) -> str:
+    """Handles a reply whose reasoning used the whole output limit."""
+    self.runaways += 1
+    RUNAWAYS.append(self.phase_name)
+    lowered = EFFORT_STEP_DOWN.get((self.effort or "").lower())
+    change = ""
+    if lowered:
+      change = (
+          f"; reasoning effort {self.effort} -> {lowered} for the rest of"
+          " this phase"
+      )
+      self.effort = lowered
+    limit = getattr(self.runner, "max_output", 0)
+    await self.session.log(
+        f"[{self.phase_name}] reply used the whole {limit}-token output limit"
+        f" on reasoning, with no text or tool call ({self.runaways} in a"
+        f" row){change}"
+    )
+    tail = " ".join((reply.reasoning or "").split())[-RUNAWAY_TAIL_CHARS:]
+    said = f' Your reasoning ended with: "...{tail}"' if tail else ""
+    return (
+        f"Your last reply used the whole {limit}-token output limit on hidden"
+        " reasoning and contained no text and no tool call, so nothing"
+        f" happened and that reasoning is lost.{said} Do not plan the whole"
+        " task again. Take the next single concrete step now with a tool call:"
+        " write the script or file you were planning (in parts if it is long),"
+        " or run one check."
+    )
+
+  async def _finish_nudge(
+      self, reply_text: str, allow_intent: bool = True
+  ) -> str | None:
+    """Returns a message to send back when a tool-less reply is not a real end."""
+    if (
+        allow_intent
+        and announces_next_step(reply_text)
+        and self.intent_nudges < INTENT_NUDGES_MAX
+    ):
+      self.intent_nudges += 1
+      INTENT_NUDGES.append(self.phase_name)
+      await self.session.log(
+          f"[{self.phase_name}] reply announced a next step without calling a"
+          " tool; asking the model to carry it out"
+      )
+      return (
+          "You announced a next step but called no tool, so it did not happen."
+          " Carry it out now with tool calls. Reply without a tool call only"
+          f" when {self.phase_name} is complete, and then give your structured"
+          " summary."
+      )
+    if self.finish_check is None or self.finish_checked:
+      return None
+    self.finish_checked = True
+    try:
+      nudge = await self.finish_check()
+    except (taskbridge.TaskError, RuntimeError) as exc:
+      await self.session.log(f"[{self.phase_name}] finish check failed: {exc}")
+      return None
+    if nudge:
+      await self.session.log(
+          f"[{self.phase_name}] finish check: {nudge[:160]}"
+      )
+    return nudge
 
   async def _wrap_up(self, reason: str) -> str:
     self.messages.append({
@@ -380,6 +534,22 @@ async def _persist_ledger(session: taskbridge.Session, ledger: str) -> None:
     await session.write_file(LEDGER_PATH, ledger)
   except (taskbridge.TaskError, RuntimeError) as exc:
     await session.log(f"could not persist ledger: {exc}")
+
+
+async def _gate_check(
+    session: taskbridge.Session, produced: list[dict[str, Any]], when: str
+) -> dict[str, Any]:
+  """Runs the deterministic gates (or a disabled placeholder) and logs them."""
+  if not HARNESS_GATES:
+    return {"hard": [], "warn": [], "notes": ["gates disabled"], "files": 0,
+            "skipped": True}
+  gate = await gates.run_gates(session, produced)
+  digest = " | ".join(gate.get("hard") or [])[:800]
+  await session.log(
+      f"Gate check {when}: {gates.score(gate)} hard finding(s) in"
+      f" {gate.get('files', 0)} file(s)" + (f": {digest}" if digest else "")
+  )
+  return gate
 
 
 def _verdict(report: str) -> str:
@@ -526,6 +696,27 @@ async def solve(session: taskbridge.Session) -> str:
   await session.log(
       f"=== Phase 2: Execute (budget ~{exec_minutes}m, reserve ~{int(verify_reserve // 60)}m, max_turns={WORKER_MAX_TURNS}) ==="
   )
+
+  def no_deliverable_check(
+      reserve: float,
+  ) -> Callable[[], Awaitable[str | None]]:
+    """Keeps a writing phase going once if it ends with nothing to be graded."""
+
+    async def check() -> str | None:
+      left_now = session.time_left()
+      if left_now is not None and left_now - reserve < MIN_PHASE_SEC:
+        return None
+      if await checkpoint.query_produced(session) != []:
+        return None  # files were produced, or the listing failed
+      return (
+          "No file has been created or changed in the task's deliverable"
+          " locations yet, so nothing would be graded. The work is not"
+          " complete: write the deliverables the task asks for now, check"
+          " them, and only then reply with your structured summary."
+      )
+
+    return check
+
   worker = PhaseLoop(
       session,
       runner,
@@ -542,6 +733,7 @@ async def solve(session: taskbridge.Session) -> str:
       update_final_message=True,
       effort=llm_client.WORKER_EFFORT,
       budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["worker"],
+      finish_check=no_deliverable_check(verify_reserve),
   )
   if ledger:
     worker_prompt = (
@@ -563,13 +755,17 @@ async def solve(session: taskbridge.Session) -> str:
   if worker_summary:
     session.final_message = worker_summary
 
-  # --- Phase 3 & 4: Independent Adversarial Verification + Targeted Repair ---
+  # --- Phase 3 & 4: Deterministic Gates + Independent Verification + Repair ---
   verify_rounds = 0
   verified_ok = False
   verdicts: list[str] = []
   rollbacks = 0
   verify_turns_total = 0
   repair_turns_total = 0
+  gate_history: list[int] = []
+  gate_overrides = 0
+  fresh_repairs = 0
+  gate: dict[str, Any] | None = None
   max_rounds = MAX_VERIFY_ROUNDS if run_verify else 0
   for round_idx in range(1, max_rounds + 1):
     left = session.time_left()
@@ -588,6 +784,20 @@ async def solve(session: taskbridge.Session) -> str:
       )
       break
     verify_rounds = round_idx
+    produced_now = await checkpoint.list_produced(session)
+    produced_str = (
+        "\n".join(
+            f"  - {item['path']} ({item['size']} bytes)"
+            for item in produced_now
+        )
+        if produced_now
+        else "  (NONE — no files created or modified under guarded directories since task start!)"
+    )
+    if gate is None:
+      gate = await _gate_check(session, produced_now, f"before verify round {round_idx}")
+      gate_history.append(gates.score(gate))
+    gate_text = gates.report(gate) if HARNESS_GATES else ""
+    left = session.time_left()
     verify_window = (
         900.0
         if left is None
@@ -600,15 +810,6 @@ async def solve(session: taskbridge.Session) -> str:
     )
     await session.log(
         f"=== Phase 3: Adversarial Verify Round {round_idx} (budget ~{int(verify_window // 60)}m) ==="
-    )
-    produced_now = await checkpoint.list_produced(session)
-    produced_str = (
-        "\n".join(
-            f"  - {item['path']} ({item['size']} bytes)"
-            for item in produced_now
-        )
-        if produced_now
-        else "  (NONE — no files created or modified under guarded directories since task start!)"
     )
     verifier = PhaseLoop(
         session,
@@ -637,6 +838,7 @@ async def solve(session: taskbridge.Session) -> str:
         )
         + "### Harness-Observed Files Created/Modified on Disk Since Task Start\n"
         f"{produced_str}\n\n"
+        f"{gate_text}\n\n"
         "### Harness-Observed Tool Activity\n"
         f"{registry.audit_summary()}\n\n"
         "### Worker's Proposed Final Summary\n"
@@ -656,6 +858,15 @@ async def solve(session: taskbridge.Session) -> str:
     )
 
     verdict = _verdict(report)
+    if gates.score(gate) and verdict != "fail":
+      # A model's PASS cannot outvote a failure measured by code.
+      gate_overrides += 1
+      await session.log(
+          f"Verify round {round_idx}: verifier said {verdict.upper()}, but"
+          f" {gates.score(gate)} deterministic gate failure(s) remain;"
+          " repairing anyway."
+      )
+      verdict = "fail"
     verdicts.append(verdict)
     if verdict == "pass":
       verified_ok = True
@@ -681,41 +892,110 @@ async def solve(session: taskbridge.Session) -> str:
         if is_last_round or left is None
         else max(finish_margin + MIN_PHASE_SEC, left * 0.25)
     )
+    fresh = REPAIR_MODE == "fresh" or (
+        REPAIR_MODE == "resume-then-fresh" and round_idx > 1
+    )
     await session.log(
-        f"=== Phase 4: Targeted Repair Round {round_idx} (extra_turns={REPAIR_MAX_TURNS}) ==="
+        f"=== Phase 4: Targeted Repair Round {round_idx}"
+        f" ({'fresh context' if fresh else 'resumed worker'},"
+        f" max_turns={REPAIR_MAX_TURNS}) ==="
     )
     snap = await checkpoint.snapshot(session, f"pre-repair-{round_idx}")
     guarded = snap is not None and bool(checkpoint.deliverable_paths(snap))
-    score_before = (
-        await checkpoint.defect_score(
-            session, checkpoint.deliverable_paths(snap)
-        )
-        if guarded
-        else 0
-    )
+    use_gates = HARNESS_GATES and gate is not None and not gate.get("skipped")
+    if use_gates:
+      score_before = 10 * gates.score(gate)
+    elif guarded:
+      score_before = await checkpoint.defect_score(
+          session, checkpoint.deliverable_paths(snap)
+      )
+    else:
+      score_before = 0
     summary_before = worker_summary
     mcp_calls_before = len(registry.mcp_action_log)
-    turns_before_repair = worker.turns
-    worker.phase_name = f"phase4-repair-{round_idx}"
-    worker.budget_usd = llm_client.TASK_BUDGET_USD * BUDGET_SHARE["repair"]
-    worker_summary = await worker.continue_with(
-        prompts.REPAIR_PROMPT.format(verifier_report=report),
-        reserve_sec=repair_reserve,
-        extra_turns=REPAIR_MAX_TURNS,
+    repair_request = prompts.REPAIR_PROMPT.format(
+        gate_report=gate_text, verifier_report=report or "(no report)"
     )
-    repair_used_turns = worker.turns - turns_before_repair
+    if fresh:
+      fresh_repairs += 1
+      left = session.time_left()
+      repairer = PhaseLoop(
+          session,
+          runner,
+          registry,
+          phase_name=f"phase4-repair-{round_idx}-fresh",
+          system_prompt=prompts.REPAIR_FRESH_SYSTEM.format(
+              workdir=session.workdir,
+              mcp_section=mcp_section,
+              phase_minutes="unlimited"
+              if left is None
+              else str(max(1, int(max(0.0, left - repair_reserve) // 60))),
+          ),
+          read_only=False,
+          reserve_sec=repair_reserve,
+          max_turns=REPAIR_MAX_TURNS,
+          update_final_message=False,
+          effort=llm_client.WORKER_EFFORT,
+          budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["repair"],
+          finish_check=no_deliverable_check(repair_reserve),
+      )
+      fresh_summary = await repairer.run(
+          prompts.REPAIR_FRESH_PROMPT.format(
+              instruction=session.instruction,
+              ledger=ledger or "(no ledger was produced)",
+              produced=produced_str,
+              repair_request=repair_request,
+              worker_summary=(worker_summary or "(none)")[:6000],
+          )
+      )
+      repair_used_turns = repairer.turns
+      if fresh_summary:
+        worker_summary = (
+            (worker_summary or "")
+            + "\n\n## Corrections made after independent verification\n"
+            + fresh_summary
+        ).strip()
+    else:
+      turns_before_repair = worker.turns
+      worker.phase_name = f"phase4-repair-{round_idx}"
+      worker.budget_usd = llm_client.TASK_BUDGET_USD * BUDGET_SHARE["repair"]
+      worker.finish_check = no_deliverable_check(repair_reserve)
+      worker.finish_checked = False
+      worker.intent_nudges = 0
+      worker.runaways = 0
+      worker.effort = llm_client.WORKER_EFFORT
+      worker_summary = await worker.continue_with(
+          repair_request,
+          reserve_sec=repair_reserve,
+          extra_turns=REPAIR_MAX_TURNS,
+      )
+      repair_used_turns = worker.turns - turns_before_repair
     repair_turns_total += repair_used_turns
     await session.log(
         f"Repair round {round_idx} completed in {repair_used_turns} turn(s)."
     )
-    if guarded:
+    gate_after: dict[str, Any] | None = None
+    if use_gates:
+      gate_after = await _gate_check(
+          session, await checkpoint.list_produced(session),
+          f"after repair round {round_idx}",
+      )
+      gate_history.append(gates.score(gate_after))
+      score_after = (
+          score_before if gate_after.get("skipped")
+          else 10 * gates.score(gate_after)
+      )
+    elif guarded:
       score_after = await checkpoint.defect_score(
           session, checkpoint.deliverable_paths(snap)
       )
-      await session.log(
-          f"Repair round {round_idx} deterministic defect score:"
-          f" {score_before} -> {score_after}"
-      )
+    else:
+      score_after = score_before
+    await session.log(
+        f"Repair round {round_idx} deterministic defect score:"
+        f" {score_before} -> {score_after}"
+    )
+    if guarded:
       repair_used_mcp = len(registry.mcp_action_log) > mcp_calls_before
       if score_after > score_before and repair_used_mcp:
         # App actions cannot be undone; restoring files under a live app
@@ -735,6 +1015,8 @@ async def solve(session: taskbridge.Session) -> str:
             " and stopping repairs."
         )
         break
+    # The next round verifies the repaired files against fresh gate results.
+    gate = gate_after if use_gates else None
     if worker_summary:
       session.final_message = worker_summary
 
@@ -753,6 +1035,16 @@ async def solve(session: taskbridge.Session) -> str:
           "worker": worker_phase2_turns,
           "verify": verify_turns_total,
           "repair": repair_turns_total,
+      },
+      extra={
+          "gates": HARNESS_GATES,
+          "gate_hard": gate_history,
+          "gate_overrides": gate_overrides,
+          "repair_mode": REPAIR_MODE,
+          "fresh_repairs": fresh_repairs,
+          "model_failed_phases": list(MODEL_FAILED_PHASES),
+          "intent_nudges": list(INTENT_NUDGES),
+          "runaway_replies": list(RUNAWAYS),
       },
   )
   return (
@@ -774,6 +1066,7 @@ async def _log_metrics(
     verdicts: list[str] | None = None,
     rollbacks: int = 0,
     phase_turns: dict[str, int] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
   metrics = {
       "mode": mode,
@@ -802,4 +1095,5 @@ async def _log_metrics(
       "modified_files": len(registry.modified_files),
       "mcp_calls": len(registry.mcp_action_log),
   }
+  metrics.update(extra or {})
   await session.log("pe-vericore metrics: " + json.dumps(metrics))

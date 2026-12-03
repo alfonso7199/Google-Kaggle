@@ -121,7 +121,9 @@ TRIM_HEAD, TRIM_TAIL = 700, 300
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
-RETRY_WAITS = (5, 15, 30, 60, 120)
+# Rate limits (429) on shared endpoints can last many minutes; the time-left
+# check in complete() still stops waiting before a phase runs out of time.
+RETRY_WAITS = (5, 15, 30, 60, 120, 180, 240, 300, 300)
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -645,6 +647,10 @@ class StreamBadRequest(openai.OpenAIError):
 
 class StreamCut(openai.OpenAIError):
   pass
+
+
+# Every model failure complete() can raise once its retries are used up.
+MODEL_ERRORS = (openai.OpenAIError,)
 
 
 def stream_error(error: Any) -> openai.OpenAIError:

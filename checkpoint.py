@@ -40,11 +40,25 @@ def parse_json_output(text: str | None) -> dict[str, Any]:
   parse here once reported a rollback that HAD happened as "not restored".
   The last line that parses as a JSON object wins.
   """
-  for line in reversed((text or "").strip().splitlines()):
+  lines = (text or "").strip().splitlines()
+  for line in reversed(lines):
     line = line.strip()
     if line.startswith("{"):
       try:
         obj = json.loads(line)
+      except ValueError:
+        continue
+      if isinstance(obj, dict):
+        return obj
+  # Multi-line (indented) JSON, as the deliverable auditor prints: try each
+  # line that opens an object at column 0, last first. Until v6 this case
+  # raised, so every repair round scored "0 -> 0" and the rollback guard never
+  # fired.
+  decoder = json.JSONDecoder()
+  for i in range(len(lines) - 1, -1, -1):
+    if lines[i].startswith("{"):
+      try:
+        obj, _ = decoder.raw_decode("\n".join(lines[i:]).strip())
       except ValueError:
         continue
       if isinstance(obj, dict):
@@ -272,7 +286,7 @@ async def defect_score(
   total = 0
   for path in targets[:MAX_AUDITED_FILES]:
     cmd = tools._inline_py_command(  # pylint: disable=protected-access
-        auditor.DELIVERABLE_AUDITOR_SCRIPT, [path]
+        auditor.DELIVERABLE_AUDITOR_SCRIPT, [path, session.workdir]
     )
     try:
       res = await session.exec(cmd, timeout_sec=180)
@@ -289,8 +303,15 @@ def deliverable_paths(snap: dict[str, Any]) -> list[str]:
 
 async def list_produced(session: taskbridge.Session) -> list[dict[str, Any]]:
   """Lists agent-created/modified files under guarded roots since task start."""
+  return await query_produced(session) or []
+
+
+async def query_produced(
+    session: taskbridge.Session,
+) -> list[dict[str, Any]] | None:
+  """Like list_produced, but None when the listing could not be made."""
   if session.workdir.rstrip("/") in ("", "/tmp"):
-    return []
+    return None
   roots = output_roots(session.instruction or "", session.workdir)
   cmd = tools._inline_py_command(  # pylint: disable=protected-access
       LIST_PRODUCED_SCRIPT, [json.dumps(roots), MARKER]
@@ -302,4 +323,4 @@ async def list_produced(session: taskbridge.Session) -> list[dict[str, Any]]:
       return list(info.get("produced") or [])
   except (taskbridge.TaskError, RuntimeError, ValueError):
     pass
-  return []
+  return None

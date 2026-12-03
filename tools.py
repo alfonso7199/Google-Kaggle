@@ -226,8 +226,12 @@ CORE_READ_TOOLS = [
         " archive (.zip, .xlsx, .docx, .pdf, .dxf, .ifc, .py, .csv, .json,"
         " .md). Checks ZIP CRC & every inner member, Excel error cells"
         " (#REF!/#DIV/0!/#VALUE!/#NAME?/NaN) AND uncached formulas (data_only"
-        " None), DOCX/PDF readability & placeholders, DXF extents, and IFC"
-        " express_rules validation.",
+        " None), DOCX/PDF readability & placeholders, DXF extents, CSV/XLSX"
+        " headers against any matching template or *.schema.json in the task"
+        " folder, and IFC files without needing ifcopenshell: STEP syntax,"
+        " undefined references, IFC4 attribute counts, duplicate storey"
+        " elevations, element sizes (unit errors), hard clashes of MEP"
+        " elements and whether each service route is one connected network.",
         ["path"],
         path={"type": "string"},
     ),
@@ -605,8 +609,10 @@ class ToolRegistry:
         return clip(res.get("output") or f"exit code {res.get('exit_code')}")
 
       if name == "audit_deliverable":
-        target = str(args["path"])
-        cmd = _inline_py_command(auditor.DELIVERABLE_AUDITOR_SCRIPT, [target])
+        target = self.resolve_path(str(args["path"]))
+        cmd = _inline_py_command(
+            auditor.DELIVERABLE_AUDITOR_SCRIPT, [target, self.session.workdir]
+        )
         res = await self.session.exec(cmd, timeout_sec=180)
         return clip(res.get("output") or f"exit code {res.get('exit_code')}")
 

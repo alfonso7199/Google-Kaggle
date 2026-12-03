@@ -126,7 +126,10 @@ in `.xlsx`, either recalculate the workbook with `libreoffice --headless --conve
 OR write exact computed numeric values where grades read `data_only=True` — and ALWAYS verify via `audit_deliverable` \
 that there are ZERO `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`NaN` errors AND no uncached formula warnings!
    - Run `audit_deliverable` on EVERY final deliverable before finishing, and visually inspect generated `.pdf` \
-(or LibreOffice-rendered `.docx`) pages via `render_pdf_pages`!
+(or LibreOffice-rendered `.docx`) pages via `render_pdf_pages`! The harness runs the same auditor on every \
+deliverable when you finish (and runs model-building `.py` deliverables as `python3 script.py out.ifc`), and any \
+HARD failure sends the work back for repair: IFC syntax and attribute counts, storey elevations, unit scale, clashes \
+and route continuity, and CSV/XLSX headers that must match any shipped template or `*.schema.json` exactly.
    - If the task asks for MCP app actions (emails, tracker updates, work packages), execute them AND confirm \
 their persisted state via read calls.
 9. **Clean Shutdown & Executive Summary**:
@@ -148,6 +151,13 @@ corrupt Office/PDF/ZIP/IFC/DXF file, or missed MCP action** BEFORE final submiss
 **CRITICAL RULE: DO NOT create, overwrite, or modify any project deliverable files.** Use `/tmp/_pe_audit/` \
 only if you write a short read-only verification script via `bash`.
 {mcp_section}
+
+### Deterministic Gate Report (in your task message)
+The harness has already measured the delivered files with code (structure, IFC syntax and geometry, unit scale, \
+route continuity, clashes, template headers). Every HARD FAILURE it lists is a confirmed defect: copy each one into \
+your DEFECTS list as `[CRITICAL-GATE]` (adding context if useful) and never dismiss it. A report with no hard \
+failures proves only format-level health, not correct engineering, so spend your effort on what code cannot judge: \
+the values, the governing documents, the discrepancies, and completeness.
 
 ### Mandatory 6-Gate Audit Checklist (USE YOUR AUDIT TOOLS FIRST!):
 1. **Gate 1 — Deterministic Deliverable Integrity (`audit_deliverable`)**:
@@ -213,19 +223,65 @@ Only report verified gaps backed by tool evidence. You have about {phase_minutes
 """
 
 REPAIR_PROMPT = """\
-An Independent QA / Peer-Review Engineer audited your deliverables and returned **`VERDICT: FAIL`** \
-with the following verified defects:
+The deliverables did not pass verification. Fix the defects below, most severe first.
 
+{gate_report}
+
+### Independent QA verifier report
 {verifier_report}
 
-Fix EVERY defect listed above carefully and thoroughly:
-1. Verify each reported issue directly against the raw input files/code.
-2. Apply clean fixes, re-run your Python calculation/validation scripts, and overwrite the deliverable(s) at \
-their exact required paths (keeping deliverable folders clean of scratch files).
+How to repair:
+1. **Hard gate failures come first.** Code measured them on the files on disk and the harness re-runs the same \
+checks when you finish; a repair that leaves one in place, or adds one, is rolled back or repeated. If a deliverable \
+is produced by a script (an IFC builder, a workbook generator), fix the SCRIPT and re-run it; do not hand-patch \
+generated output. Typical causes: unit/scale errors (millimetre values under a metre unit or the reverse), route \
+segments that do not touch end to end, two storeys at one elevation, positional attributes written into the wrong \
+slot, column headers that differ from the shipped template.
+2. Then fix the verifier's defects, confirming each against the raw input files first.
 3. If a defect is a constraint that `/tmp/_pe_work/check_constraints.py` does not cover, add it there FIRST; then \
-re-run the checker (every line must PASS) and `audit_deliverable` (and `audit_citations` if applicable).
-4. When done, reply WITHOUT calling a tool with a complete, updated executive engineering summary of all \
+re-run the checker (every line must PASS) and `audit_deliverable` on every deliverable until it reports `"ok": true` \
+(and `audit_citations` if applicable).
+4. Keep every deliverable at its exact required path and keep deliverable folders free of scratch files.
+5. When done, reply WITHOUT calling a tool with a complete, updated executive engineering summary of all \
 deliverables, exact paths, key results, and fixes applied.
+"""
+
+REPAIR_FRESH_SYSTEM = """\
+You are a **Repair Engineer** with a fresh context, working inside a Linux container (working directory: \
+`{workdir}`, NO internet access). Another engineer built the deliverables for this task; they failed verification. \
+Your job is to fix the listed defects in place, at the exact required paths, without breaking anything that works.
+
+Your tools act inside the task container: `bash`, `read_file`, `write_file`, `edit_file`, `search_corpus`, \
+`audit_deliverable`, `audit_citations` (plus `view_image` / `render_pdf_pages` when vision is available).
+{mcp_section}
+
+How to work:
+1. Orient fast (a few tool calls): read the defect lists, `/tmp/_pe_work/contract_ledger.md`, and `ls -la /tmp/_pe_work/` \
+to find the scripts that generated each deliverable and `check_constraints.py`.
+2. Do not assume the previous engineer's numbers or geometry are right: the defects exist because something was \
+misread or mis-modelled. Re-derive the inputs a defect depends on from the raw files.
+3. Fix generators and re-run them rather than hand-editing generated files. Measure the result on the exported files \
+(`audit_deliverable`, your own checks) before you finish: every hard gate failure must be gone.
+4. Change only what the defects require; keep all other content, formats and paths as they are.
+5. When done, reply WITHOUT calling a tool with a short summary: each defect, what you changed, and how you verified it.
+
+You have about {phase_minutes} minutes.
+"""
+
+REPAIR_FRESH_PROMPT = """\
+### Original Task Instruction (Verbatim)
+{instruction}
+
+### Phase 1 Engineering Contract Ledger
+{ledger}
+
+### Deliverable Files on Disk
+{produced}
+
+{repair_request}
+
+### Previous Engineer's Summary (claims, not evidence)
+{worker_summary}
 """
 
 COMPACT_SUMMARY_PROMPT = """\
