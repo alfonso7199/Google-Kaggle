@@ -52,14 +52,39 @@ HARNESS_GATES = os.environ.get("HARNESS_GATES", "on").strip().lower() != "off"
 # lost content the worker had (8-task check: register hits 19 -> 9, DXF rows
 # out of sync), so those rounds resume the worker as v5 did.
 REPAIR_MODE = os.environ.get("REPAIR_MODE", "resume-then-fresh").strip().lower()
+# A fresh repair agent has to re-read the files before it can change them.
+# Given a few minutes at the end of a task, it rewrote a model half way and
+# left a schema violation, so short windows resume the worker instead.
+FRESH_MIN_SEC = 900
+# Time a repair round leaves for the post-repair gate. run_gates() skips below
+# gates.MIN_SECONDS_LEFT, and the last call of a phase can overrun its reserve
+# by minutes; a last round that ran to the 180 s finish margin was never
+# re-checked, so the rollback guard could not fire.
+GATE_AFTER_REPAIR_SEC = gates.MIN_SECONDS_LEFT + 300
 
 
-def repair_is_fresh(round_idx: int, gate_hard: int, mode: str | None = None) -> bool:
+def repair_is_fresh(
+    round_idx: int,
+    gate_hard: int,
+    mode: str | None = None,
+    window_sec: float | None = None,
+) -> bool:
   """Whether repair round `round_idx` starts a fresh-context repair agent."""
   mode = REPAIR_MODE if mode is None else mode
   if mode == "fresh":
     return True
+  if window_sec is not None and window_sec < FRESH_MIN_SEC:
+    return False
   return mode == "resume-then-fresh" and round_idx > 1 and gate_hard > 0
+
+
+def repair_floor(finish_margin: float, gated: bool) -> float:
+  """Seconds a repair round must leave when it ends.
+
+  With gates on, enough for the post-repair gate to run and, if the repair
+  made things worse, for the rollback; otherwise the plain finish margin.
+  """
+  return max(finish_margin, GATE_AFTER_REPAIR_SEC) if gated else finish_margin
 # Cumulative shares of TASK_BUDGET_USD at which each phase must wrap up.
 # Worker stops at 0.60 (not 0.70): its last call plus the wrap-up overshoot by
 # ~0.10-0.15, which skipped Verify in 2 of 3 short calibration tasks.
@@ -892,8 +917,10 @@ async def solve(session: taskbridge.Session) -> str:
       )
       break
 
+    use_gates = HARNESS_GATES and gate is not None and not gate.get("skipped")
+    floor = repair_floor(finish_margin, use_gates)
     left = session.time_left()
-    if left is not None and left < finish_margin + MIN_PHASE_SEC:
+    if left is not None and left < floor + MIN_PHASE_SEC:
       await session.log(
           f"Skipping repair round {round_idx}: only {int(left)}s remaining"
       )
@@ -901,12 +928,15 @@ async def solve(session: taskbridge.Session) -> str:
 
     is_last_round = round_idx == max_rounds
     repair_reserve = (
-        finish_margin
+        floor
         if is_last_round or left is None
-        else max(finish_margin + MIN_PHASE_SEC, left * 0.25)
+        else max(floor + MIN_PHASE_SEC, left * 0.25)
     )
     gate_hard = gates.score(gate)
-    fresh = repair_is_fresh(round_idx, gate_hard)
+    fresh = repair_is_fresh(
+        round_idx, gate_hard,
+        window_sec=None if left is None else left - repair_reserve,
+    )
     await session.log(
         f"=== Phase 4: Targeted Repair Round {round_idx}"
         f" ({'fresh context' if fresh else 'resumed worker'},"
@@ -914,7 +944,6 @@ async def solve(session: taskbridge.Session) -> str:
     )
     snap = await checkpoint.snapshot(session, f"pre-repair-{round_idx}")
     guarded = snap is not None and bool(checkpoint.deliverable_paths(snap))
-    use_gates = HARNESS_GATES and gate is not None and not gate.get("skipped")
     if use_gates:
       score_before = 10 * gates.score(gate)
     elif guarded:

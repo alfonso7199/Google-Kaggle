@@ -32,6 +32,9 @@ MAX_FILES = 30
 BUILD_TIMEOUT_SEC = 600
 REPORT_CHARS = 4000
 MIN_SECONDS_LEFT = 420  # skip gates when the task is about to time out
+# Stop between files below this: one audit can take up to 240 s, and the
+# harness still needs time to roll back and finish after the gate.
+STOP_SECONDS_LEFT = 360
 
 # argv: script_path out_path timeout_sec workdir
 BUILDER_SCRIPT = r'''
@@ -131,6 +134,13 @@ async def run_gates(
       if str(p.get("path", "")).lower().endswith(checkpoint.DELIVERABLE_EXTS)
   ][:MAX_FILES]
   for idx, path in enumerate(paths):
+    left = session.time_left()
+    if left is not None and left < STOP_SECONDS_LEFT:
+      # A partial gate under-counts; marked skipped, it is never compared
+      # with a full one by the rollback guard.
+      notes.append(f"stopped after {idx} of {len(paths)} file(s): too little time left")
+      return {"hard": hard, "warn": warn, "notes": notes, "files": idx,
+              "skipped": True}
     rep = await _audit(session, path)
     if rep is None:
       notes.append(f"{path}: auditor produced no report")
