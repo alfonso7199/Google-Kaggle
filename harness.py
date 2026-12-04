@@ -44,9 +44,22 @@ LOW_TURNS_WARN = 25
 # every repair; "off" restores v5 behaviour for ablations.
 HARNESS_GATES = os.environ.get("HARNESS_GATES", "on").strip().lower() != "off"
 # "resume": repair continues the worker's conversation (v5); "fresh": a new
-# repair agent with only the files, ledger and defect lists; default: resume
-# in round 1, fresh from round 2 on.
+# repair agent with only the files, ledger and defect lists; default
+# ("resume-then-fresh"): resume in round 1, and from round 2 on start fresh
+# only while the deterministic gates still report hard failures. When the
+# gates are clean the remaining defects are judgement calls that no code can
+# score, and a fresh agent that rebuilt the whole package from a new script
+# lost content the worker had (8-task check: register hits 19 -> 9, DXF rows
+# out of sync), so those rounds resume the worker as v5 did.
 REPAIR_MODE = os.environ.get("REPAIR_MODE", "resume-then-fresh").strip().lower()
+
+
+def repair_is_fresh(round_idx: int, gate_hard: int, mode: str | None = None) -> bool:
+  """Whether repair round `round_idx` starts a fresh-context repair agent."""
+  mode = REPAIR_MODE if mode is None else mode
+  if mode == "fresh":
+    return True
+  return mode == "resume-then-fresh" and round_idx > 1 and gate_hard > 0
 # Cumulative shares of TASK_BUDGET_USD at which each phase must wrap up.
 # Worker stops at 0.60 (not 0.70): its last call plus the wrap-up overshoot by
 # ~0.10-0.15, which skipped Verify in 2 of 3 short calibration tasks.
@@ -892,13 +905,12 @@ async def solve(session: taskbridge.Session) -> str:
         if is_last_round or left is None
         else max(finish_margin + MIN_PHASE_SEC, left * 0.25)
     )
-    fresh = REPAIR_MODE == "fresh" or (
-        REPAIR_MODE == "resume-then-fresh" and round_idx > 1
-    )
+    gate_hard = gates.score(gate)
+    fresh = repair_is_fresh(round_idx, gate_hard)
     await session.log(
         f"=== Phase 4: Targeted Repair Round {round_idx}"
         f" ({'fresh context' if fresh else 'resumed worker'},"
-        f" max_turns={REPAIR_MAX_TURNS}) ==="
+        f" gate hard={gate_hard}, max_turns={REPAIR_MAX_TURNS}) ==="
     )
     snap = await checkpoint.snapshot(session, f"pre-repair-{round_idx}")
     guarded = snap is not None and bool(checkpoint.deliverable_paths(snap))
