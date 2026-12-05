@@ -78,6 +78,19 @@ def repair_is_fresh(
   return mode == "resume-then-fresh" and round_idx > 1 and gate_hard > 0
 
 
+def wait_credit_floor(reserve: float, window: float, finish_margin: float) -> float:
+  """Lowest reserve for a short fixed-window phase credited with 429 waits.
+
+  Recon (25 min) and verify (20 min) are short wall-clock windows: on the
+  NVIDIA endpoint a single 429 storm (5 s ... 300 s backoff) slept 20 of the
+  25 recon minutes, recon made half its usual tool calls and the run never
+  opened the document the grade turned on. Waits are credited back up to one
+  more window, never past the finish margin; the long execute and repair
+  phases take no credit, so verification time is not eaten by execution.
+  """
+  return max(finish_margin, reserve - window)
+
+
 def repair_floor(finish_margin: float, gated: bool) -> float:
   """Seconds a repair round must leave when it ends.
 
@@ -149,10 +162,15 @@ class PhaseLoop:
       effort: str | None = None,
       budget_usd: float = 0.0,
       finish_check: Callable[[], Awaitable[str | None]] | None = None,
+      wait_credit_floor: float | None = None,
   ) -> None:
     # finish_check: called once, when the phase would first end on a reply
     # without a tool call; a returned message is sent back instead of ending.
     self.finish_check = finish_check
+    # With a floor, time spent waiting out 429s does not count against this
+    # phase: its reserve drops by the seconds waited, down to the floor.
+    self.wait_credit_floor = wait_credit_floor
+    self.wait_mark = getattr(runner, "retry_wait_sec", 0.0)
     self.finish_checked = False
     self.intent_nudges = 0
     self.runaways = 0  # consecutive output-limit replies with nothing visible
@@ -177,7 +195,16 @@ class PhaseLoop:
     self.budget_usd = budget_usd  # absolute task-spend ceiling for this phase
     self.model_failed = False  # phase ended early: endpoint failed past retries
 
+  def reserve_now(self) -> float:
+    """The phase's reserve, less the retry waits since it started (to the floor)."""
+    if self.wait_credit_floor is None:
+      return self.reserve_sec
+    waited = max(0.0, getattr(self.runner, "retry_wait_sec", 0.0) - self.wait_mark)
+    floor = min(self.wait_credit_floor, self.reserve_sec)
+    return max(floor, self.reserve_sec - waited)
+
   async def run(self, user_message: str) -> str:
+    self.wait_mark = getattr(self.runner, "retry_wait_sec", 0.0)
     self.messages.append({"role": "user", "content": user_message})
     return await self._loop()
 
@@ -192,6 +219,7 @@ class PhaseLoop:
       self.reserve_sec = reserve_sec
     if extra_turns is not None:
       self.max_turns = self.turns + max(1, extra_turns)
+    self.wait_mark = getattr(self.runner, "retry_wait_sec", 0.0)
     self.messages.append({"role": "user", "content": user_message})
     return await self._loop()
 
@@ -200,7 +228,7 @@ class PhaseLoop:
     while self.turns < self.max_turns:
       self.turns += 1
       left = self.session.time_left()
-      if left is not None and left <= self.reserve_sec:
+      if left is not None and left <= self.reserve_now():
         return await self._wrap_up(
             f"Time budget for {self.phase_name} is reached."
         )
@@ -216,7 +244,7 @@ class PhaseLoop:
             self.messages,
             self.active_tools,
             tool_choice="auto",
-            reserve=self.reserve_sec,
+            reserve=self.reserve_now,
             prompt_tokens=self.prompt_tokens,
             compact_cb=self.compact,
             head=head,
@@ -323,7 +351,7 @@ class PhaseLoop:
         ]
         phase_left: int | None = None
         if left is not None:
-          phase_left = max(0, int((left - self.reserve_sec) // 60))
+          phase_left = max(0, int((left - self.reserve_now()) // 60))
           total_left = max(0, int(left // 60))
           status_parts.append(
               f"~{phase_left}m phase left | ~{total_left}m total left"
@@ -534,7 +562,7 @@ class PhaseLoop:
           summary_msgs,
           self.active_tools,
           tool_choice="none",
-          reserve=self.reserve_sec,
+          reserve=self.reserve_now(),
           prompt_tokens=self.prompt_tokens,
           compact_cb=None,
       )
@@ -702,6 +730,7 @@ async def solve(session: taskbridge.Session) -> str:
         update_final_message=False,
         effort=llm_client.RECON_EFFORT,
         budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["recon"],
+        wait_credit_floor=wait_credit_floor(recon_reserve, recon_budget, finish_margin),
     )
     ledger = await recon.run(
         "Inspect the workspace and any MCP apps, then produce the Engineering"
@@ -865,6 +894,9 @@ async def solve(session: taskbridge.Session) -> str:
         update_final_message=False,
         effort=llm_client.VERIFY_EFFORT,
         budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["verify"],
+        wait_credit_floor=wait_credit_floor(
+            verify_reserve_now, verify_window, finish_margin
+        ),
     )
     verify_prompt = (
         "### Original Task Instruction (Verbatim)\n"
@@ -1086,6 +1118,7 @@ async def solve(session: taskbridge.Session) -> str:
           "model_failed_phases": list(MODEL_FAILED_PHASES),
           "intent_nudges": list(INTENT_NUDGES),
           "runaway_replies": list(RUNAWAYS),
+          "retry_wait_sec": round(getattr(runner, "retry_wait_sec", 0.0)),
       },
   )
   return (

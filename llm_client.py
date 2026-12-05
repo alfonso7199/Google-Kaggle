@@ -19,7 +19,7 @@ import json
 import os
 import re
 import types
-from typing import Any
+from typing import Any, Callable
 
 import openai
 import taskbridge
@@ -684,6 +684,9 @@ class LLMRunner:
     self.total_output_tokens = 0
     self.total_cache_read_tokens = 0
     self.calls = 0
+    # Seconds slept between retries (429 storms); phases with a short fixed
+    # window are credited with it, see harness.PhaseLoop.reserve_now.
+    self.retry_wait_sec = 0.0
 
   def spent_usd(self) -> float:
     """Estimated spend so far, from provider-reported usage."""
@@ -835,22 +838,30 @@ class LLMRunner:
       tools: list[dict[str, Any]],
       *,
       tool_choice: str = "auto",
-      reserve: float = 120.0,
+      reserve: float | Callable[[], float] = 120.0,
       prompt_tokens: int = 0,
       compact_cb: Any = None,
       head: str | None = None,
   ) -> tuple[Reply, int]:
-    """Streams one completion with retries, caching, and 400 remediation."""
+    """Streams one completion with retries, caching, and 400 remediation.
+
+    `reserve` is the time to leave before the task deadline. A callable is
+    read again before each attempt, so a phase can be credited with the
+    retry waits of this very call.
+    """
     evict_old_images(messages)
     if not self.images_supported:
       strip_all_images(messages)
+
+    def reserve_now() -> float:
+      return reserve() if callable(reserve) else reserve
 
     waits = iter(RETRY_WAITS)
     cur_prompt = prompt_tokens
     while True:
       try:
         reply = await self._stream(
-            messages, tools, tool_choice, reserve, cur_prompt, head
+            messages, tools, tool_choice, reserve_now(), cur_prompt, head
         )
         if reply.finish is None:
           raise StreamCut("stream ended without finish_reason")
@@ -882,7 +893,10 @@ class LLMRunner:
       if wait is None:
         raise failure
       left = self.session.time_left()
-      if left is not None and left - wait < reserve:
+      # Counted before the check, so a credited reserve already allows for it.
+      self.retry_wait_sec += wait
+      if left is not None and left - wait < reserve_now():
+        self.retry_wait_sec -= wait
         await self.session.log(
             f"model call failed ({str(failure)[:260]}); no time to wait {wait}s"
         )
