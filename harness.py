@@ -61,6 +61,41 @@ FRESH_MIN_SEC = 900
 # by minutes; a last round that ran to the 180 s finish margin was never
 # re-checked, so the rollback guard could not fire.
 GATE_AFTER_REPAIR_SEC = gates.MIN_SECONDS_LEFT + 300
+# v7: a dedicated requirement-register pass between execute and verify. In the
+# 29-task Nemotron export the design tasks registered 18-29 % of the hard
+# requirements the grader checks; the instructions say an unregistered
+# requirement forfeits the families it governs, so p stayed near 0.1-0.3 even
+# where the design satisfied most of them (roof deck: 19 of 28 families
+# satisfied, 6 counted). "off" skips the pass for ablations.
+HARNESS_REGISTER = (
+    os.environ.get("HARNESS_REGISTER", "on").strip().lower() != "off"
+)
+REGISTER_MAX_SEC = 1500.0
+REGISTER_SHARE = 0.10
+_REGISTER_RE = re.compile(
+    r"(?:constraint|requirements?|criteria|compliance)[ _-]*(?:register|matrix|log)\b"
+    r"|\bregister\.(?:csv|xlsx|json)\b"
+    r"|\bregister\b[^.\n]{0,200}\b(?:clause|document)",
+    re.I,
+)
+REGISTER_NOT_NEEDED = "NO REGISTER REQUIRED"
+
+
+def register_required(instruction: str) -> bool:
+  """Whether the instruction asks for a requirement register of some kind.
+
+  A cheap pre-filter on the instruction text; the register agent itself
+  replies REGISTER_NOT_NEEDED when the match was a false positive (e.g. a
+  "verification register" item number in a memo request).
+  """
+  return bool(_REGISTER_RE.search(instruction or ""))
+
+
+def register_window(left: float | None) -> float:
+  """Seconds carved out of Phase 2 for the register pass."""
+  if left is None:
+    return REGISTER_MAX_SEC
+  return max(MIN_PHASE_SEC, min(REGISTER_MAX_SEC, left * REGISTER_SHARE))
 
 
 def repair_is_fresh(
@@ -101,8 +136,9 @@ def repair_floor(finish_margin: float, gated: bool) -> float:
 # Cumulative shares of TASK_BUDGET_USD at which each phase must wrap up.
 # Worker stops at 0.60 (not 0.70): its last call plus the wrap-up overshoot by
 # ~0.10-0.15, which skipped Verify in 2 of 3 short calibration tasks.
-BUDGET_SHARE = {"recon": 0.10, "worker": 0.60, "verify_start": 0.80,
-                "verify": 0.90, "repair": 1.00}
+BUDGET_SHARE = {"recon": 0.10, "worker": 0.60, "register": 0.70,
+                "verify_start": 0.80, "verify": 0.90, "repair": 1.00}
+REGISTER_MAX_TURNS = int(os.environ.get("REGISTER_MAX_TURNS", "60"))
 # Phases that ended early because the model endpoint failed past all retries.
 MODEL_FAILED_PHASES: list[str] = []
 # Replies without a tool call that only announced the next action, which the
@@ -588,6 +624,7 @@ class PhaseLoop:
 
 LEDGER_PATH = "/tmp/_pe_work/contract_ledger.md"
 CHECKER_PATH = "/tmp/_pe_work/check_constraints.py"
+REGISTER_BUILDER = "/tmp/_pe_work/build_register.py"
 
 
 async def _persist_ledger(session: taskbridge.Session, ledger: str) -> None:
@@ -616,6 +653,163 @@ async def _gate_check(
       f" {gate.get('files', 0)} file(s)" + (f": {digest}" if digest else "")
   )
   return gate
+
+
+def _produced_text(produced: list[dict[str, Any]]) -> str:
+  if not produced:
+    return "  (NONE — no files created or modified under guarded directories since task start!)"
+  return "\n".join(f"  - {item['path']} ({item['size']} bytes)" for item in produced)
+
+
+async def _register_pass(
+    session: taskbridge.Session,
+    runner: llm_client.LLMRunner,
+    registry: tools.ToolRegistry,
+    *,
+    mcp_section: str,
+    ledger: str,
+    worker_summary: str,
+    window: float,
+    min_reserve: float,
+    finish_margin: float,
+) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+  """Phase 2R: a fresh agent completes and checks the requirement register.
+
+  Returns (summary, gate result to reuse before verify round 1, metrics). The
+  deliverables are snapshotted first and restored when the deterministic
+  gates find more hard failures afterwards (e.g. a rebuilt archive that lost
+  a member), so the pass can add rows but cannot break the package.
+  """
+  info: dict[str, Any] = {"ran": False}
+  left = session.time_left()
+  reserve = min_reserve if left is None else max(min_reserve, left - window)
+  if left is not None and left - reserve < MIN_PHASE_SEC:
+    await session.log(f"Skipping register pass: only {int(left)}s remaining")
+    info["skipped"] = "time"
+    return "", None, info
+  produced = await checkpoint.list_produced(session)
+  if not produced:
+    info["skipped"] = "no deliverables"
+    return "", None, info
+  gate_before = await _gate_check(session, produced, "before register pass")
+  snap = await checkpoint.snapshot(session, "pre-register")
+  left = session.time_left()
+  phase_sec = window if left is None else max(0.0, left - reserve)
+  await session.log(
+      f"=== Phase 2R: Requirement Register (budget ~{int(phase_sec // 60)}m) ==="
+  )
+  agent = PhaseLoop(
+      session,
+      runner,
+      registry,
+      phase_name="phase2r-register",
+      system_prompt=prompts.REGISTER_SYSTEM.format(
+          workdir=session.workdir,
+          mcp_section=mcp_section,
+          phase_minutes=max(1, int(phase_sec // 60)),
+      ),
+      read_only=False,
+      reserve_sec=reserve,
+      max_turns=REGISTER_MAX_TURNS,
+      update_final_message=False,
+      effort=llm_client.WORKER_EFFORT,
+      budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["register"],
+      wait_credit_floor=wait_credit_floor(reserve, phase_sec, finish_margin),
+  )
+  summary = await agent.run(
+      prompts.REGISTER_PROMPT.format(
+          instruction=session.instruction,
+          ledger=ledger or "(no ledger was produced)",
+          produced=_produced_text(produced),
+          worker_summary=(worker_summary or "(none)")[:6000],
+      )
+  )
+  info.update(ran=True, turns=agent.turns)
+  if REGISTER_NOT_NEEDED in (summary or "").upper()[:300]:
+    info["not_needed"] = True
+    await session.log("Register pass: no register is asked for; nothing changed.")
+    return "", gate_before, info
+  gate_after = await _gate_check(
+      session, await checkpoint.list_produced(session), "after register pass"
+  )
+  judged = not gate_before.get("skipped") and not gate_after.get("skipped")
+  if judged and gates.score(gate_after) > gates.score(gate_before):
+    if snap is not None and await checkpoint.restore(session, snap):
+      info["rolled_back"] = True
+      try:  # repairs re-run build_register.py if it exists; retire it
+        await session.exec(
+            f"mv -f {REGISTER_BUILDER} {REGISTER_BUILDER}.rejected 2>/dev/null; true",
+            timeout_sec=30,
+        )
+      except (taskbridge.TaskError, RuntimeError):
+        pass
+      await session.log(
+          f"Register pass raised hard gate findings {gates.score(gate_before)}"
+          f" -> {gates.score(gate_after)}; restored the deliverables."
+      )
+      return "", gate_before, info
+    await session.log("Register pass worsened the gates and could not be undone.")
+  return summary or "", gate_after, info
+
+
+async def _reapply_register(
+    session: taskbridge.Session,
+    gate: dict[str, Any] | None,
+    when: str,
+    tag: str,
+) -> tuple[dict[str, Any] | None, str]:
+  """Re-runs the Phase 2R register builder after a repair round.
+
+  Repairs regenerate deliverables with the worker's own build scripts, and
+  those scripts write the worker's first, shorter register over the one the
+  register pass completed (v7a: 37 -> 15, 49 -> 31 and 62 -> 40 rows), even
+  when the repair prompt asks to re-run the builder. The builder replaces only
+  the register, so the harness re-runs it itself. The deliverables are
+  snapshotted first and restored when the builder fails or the deterministic
+  gates get worse.
+
+  Returns (gate result for the next round, outcome): outcome is "absent",
+  "no snapshot", "failed", "worse" or "applied".
+  """
+  try:
+    res = await session.exec(f"test -f {REGISTER_BUILDER}", timeout_sec=30)
+  except (taskbridge.TaskError, RuntimeError):
+    return gate, "absent"
+  if res.get("exit_code") != 0:
+    return gate, "absent"
+  snap = await checkpoint.snapshot(session, f"pre-register-{tag}")
+  if snap is None:  # cannot undo a bad rebuild, so leave the package alone
+    await session.log(f"Register re-apply {when} skipped: no snapshot.")
+    return gate, "no snapshot"
+  try:
+    res = await session.exec(f"python3 {REGISTER_BUILDER}", timeout_sec=300)
+    ok = res.get("exit_code") == 0 and not res.get("timed_out")
+    detail = (res.get("output") or "").strip()[-200:]
+  except (taskbridge.TaskError, RuntimeError) as exc:
+    ok, detail = False, str(exc)[:200]
+  if not ok:
+    restored = await checkpoint.restore(session, snap)
+    await session.log(
+        f"Register re-apply {when} failed ({detail});"
+        + (" restored the deliverables." if restored else " restore failed.")
+    )
+    return gate, "failed"
+  if gate is None or gate.get("skipped"):
+    await session.log(f"Register re-applied {when}: {detail}")
+    return gate, "applied"
+  gate_new = await _gate_check(
+      session, await checkpoint.list_produced(session),
+      f"after register re-apply ({when})",
+  )
+  if not gate_new.get("skipped") and gates.score(gate_new) > gates.score(gate):
+    if await checkpoint.restore(session, snap):
+      await session.log(
+          f"Register re-apply {when} raised hard gate findings"
+          f" {gates.score(gate)} -> {gates.score(gate_new)}; restored."
+      )
+      return gate, "worse"
+  await session.log(f"Register re-applied {when}: {detail}")
+  return gate_new, "applied"
 
 
 def _verdict(report: str) -> str:
@@ -754,14 +948,19 @@ async def solve(session: taskbridge.Session) -> str:
     )
   else:
     verify_reserve = finish_margin
+  run_register = HARNESS_REGISTER and register_required(session.instruction)
+  reg_window = register_window(left) if run_register else 0.0
+  worker_reserve = verify_reserve + reg_window
 
   exec_minutes = (
       "unlimited"
       if left is None
-      else str(max(1, int(max(0.0, left - verify_reserve) // 60)))
+      else str(max(1, int(max(0.0, left - worker_reserve) // 60)))
   )
   await session.log(
-      f"=== Phase 2: Execute (budget ~{exec_minutes}m, reserve ~{int(verify_reserve // 60)}m, max_turns={WORKER_MAX_TURNS}) ==="
+      f"=== Phase 2: Execute (budget ~{exec_minutes}m, reserve ~{int(worker_reserve // 60)}m"
+      f"{f' incl. register pass ~{int(reg_window // 60)}m' if run_register else ''},"
+      f" max_turns={WORKER_MAX_TURNS}) ==="
   )
 
   def no_deliverable_check(
@@ -795,12 +994,12 @@ async def solve(session: taskbridge.Session) -> str:
           phase_minutes=exec_minutes,
       ),
       read_only=False,
-      reserve_sec=verify_reserve,
+      reserve_sec=worker_reserve,
       max_turns=WORKER_MAX_TURNS,
       update_final_message=True,
       effort=llm_client.WORKER_EFFORT,
       budget_usd=llm_client.TASK_BUDGET_USD * BUDGET_SHARE["worker"],
-      finish_check=no_deliverable_check(verify_reserve),
+      finish_check=no_deliverable_check(worker_reserve),
   )
   if ledger:
     worker_prompt = (
@@ -822,6 +1021,32 @@ async def solve(session: taskbridge.Session) -> str:
   if worker_summary:
     session.final_message = worker_summary
 
+  # --- Phase 2R: Requirement register pass (v7) ---
+  gate: dict[str, Any] | None = None
+  register_info: dict[str, Any] = {"required": run_register}
+  register_live = False  # a kept register pass is re-applied after repairs
+  if run_register:
+    reg_summary, gate, info = await _register_pass(
+        session,
+        runner,
+        registry,
+        mcp_section=mcp_section,
+        ledger=ledger,
+        worker_summary=worker_summary,
+        window=reg_window,
+        min_reserve=verify_reserve,
+        finish_margin=finish_margin,
+    )
+    register_info.update(info)
+    if reg_summary:
+      register_live = True
+      worker_summary = (
+          (worker_summary or "")
+          + "\n\n## Requirement register pass\n"
+          + reg_summary
+      ).strip()
+      session.final_message = worker_summary
+
   # --- Phase 3 & 4: Deterministic Gates + Independent Verification + Repair ---
   verify_rounds = 0
   verified_ok = False
@@ -832,7 +1057,6 @@ async def solve(session: taskbridge.Session) -> str:
   gate_history: list[int] = []
   gate_overrides = 0
   fresh_repairs = 0
-  gate: dict[str, Any] | None = None
   max_rounds = MAX_VERIFY_ROUNDS if run_verify else 0
   for round_idx in range(1, max_rounds + 1):
     left = session.time_left()
@@ -1088,6 +1312,11 @@ async def solve(session: taskbridge.Session) -> str:
             " and stopping repairs."
         )
         break
+    if register_live:
+      gate_after, outcome = await _reapply_register(
+          session, gate_after, f"after repair round {round_idx}", f"r{round_idx}"
+      )
+      register_info.setdefault("reapplied", []).append(outcome)
     # The next round verifies the repaired files against fresh gate results.
     gate = gate_after if use_gates else None
     if worker_summary:
@@ -1106,6 +1335,7 @@ async def solve(session: taskbridge.Session) -> str:
       phase_turns={
           "recon": recon_turns,
           "worker": worker_phase2_turns,
+          "register": register_info.get("turns", 0),
           "verify": verify_turns_total,
           "repair": repair_turns_total,
       },
@@ -1119,6 +1349,7 @@ async def solve(session: taskbridge.Session) -> str:
           "intent_nudges": list(INTENT_NUDGES),
           "runaway_replies": list(RUNAWAYS),
           "retry_wait_sec": round(getattr(runner, "retry_wait_sec", 0.0)),
+          "register": register_info,
       },
   )
   return (
