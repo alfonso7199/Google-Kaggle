@@ -1,0 +1,18 @@
+# Local test proxy: the kit's model_proxy/config.yaml settings (LiteLLM 1.90.0,
+# drop_params false for Claude, effort_default + judge_fallback callbacks,
+# 3 retries), with Claude Opus 5.5 served by the local fake (fake_opus55.py)
+# instead of Vertex AI. Nothing here reaches the internet.
+model_list:
+  # the evaluation route: Vertex AI partner model (fake token, fake endpoint)
+  - {model_name: claude-opus-5-5, litellm_params: {model: vertex_ai/claude-opus-5-5, vertex_project: fake-project, vertex_location: global, drop_params: false, api_base: "http://127.0.0.1:8799/vertex/claude-opus-5-5"}}
+  # cross-check: the first-party Anthropic route of the same LiteLLM
+  - {model_name: claude-anthropic, litellm_params: {model: anthropic/claude-opus-5-5, api_base: "http://127.0.0.1:8799", api_key: fake-anthropic-key, drop_params: false}}
+
+litellm_settings:
+  callbacks: [vertex_fake_auth.instance, effort_default.instance, judge_fallback.instance]
+  drop_params: true
+  num_retries: 3
+  request_timeout: 1800
+
+general_settings:
+  master_key: sk-local-test

@@ -2,8 +2,8 @@
 
 A model-agnostic agent harness for **Physical-Engineering's Last Exam (PLE)**. Four phases (Recon → Execute → independent Verify → checkpointed Repair) share one model. Around them sit deterministic deliverable auditors, a runtime vision probe and a per-task USD budget controller.
 
-- **Declared model:** `google-cloud/gemini-3.8-flash` (`submission.yaml`)
-- **Dev-set artifacts:** `artifacts/`, exported unmodified by `eval/run.py` from commit `91c0c7e` of this harness (`manifest.json` records it by its original id, `03d15fb`; only the commit author and message changed). They were generated with `nvidia/nemotron-3.5-super-vl-120b-a12b` on the free NVIDIA Build API (an open-weight model of our own, allowed for local runs). `model_api` was then switched back to the declared model. `kit artifacts` reports 29 of 29 tasks usable.
+- **Declared model:** `google-cloud/claude-opus-5-5` (`submission.yaml`). It was `google-cloud/gemini-3.8-flash` until commit `c5c3143`; see *Claude Opus 5.5* below.
+- **Dev-set artifacts:** `artifacts/`, exported unmodified by `eval/run.py` from commit `91c0c7e` of this harness (`manifest.json` records it by its original id, `03d15fb`; only the commit author and message changed). They were generated with `nvidia/nemotron-3.5-super-vl-120b-a12b` on the free NVIDIA Build API (an open-weight model of our own, allowed for local runs). `model_api` was then switched to the declared model. `kit artifacts` reports 29 of 29 tasks usable.
 - **Local dev score (Nemotron, no budget cap):** 0.231 mean over 29 tasks: 0.359 on the 14 rubric tasks, 0.111 on the 15 checks tasks. An earlier Flash run with `TASK_BUDGET_USD=2.0` scored 0.125.
 - **Judge:** local dev scores used `gemini-3.8-flash-judge` (`JUDGE_MODEL`), not the official Claude Opus 5.5 judge.
 
@@ -20,7 +20,8 @@ The full analysis (ablations, failure analysis, cross-model results and score vs
 
 **Runtime control** (`llm_client.py`):
 - `probe_vision()` shows a 3-colour image and disables image tools on models that cannot see it.
-- MCP tool-schema sanitising for Gemini.
+- MCP tool-schema sanitising for Gemini; top-level schema fixes for Claude.
+- Claude thinking blocks released after any history edit (see *Claude Opus 5.5*).
 - Reasoning-effort clamping with fallback on 400/500.
 - Cache-friendly context trimming (`TRIM_AT_TOKENS`, `TRIM_MIN_TURNS`) and image eviction with hysteresis.
 - `TASK_BUDGET_USD`, priced per model by `MODEL_PRICES`.
@@ -44,6 +45,17 @@ The full analysis (ablations, failure analysis, cross-model results and score vs
 | `MAX_VERIFY_ROUNDS` | `2` | verify/repair rounds |
 | `RECON_EFFORT` / `WORKER_EFFORT` / `VERIFY_EFFORT` | `high` | reasoning effort per phase |
 | `MAX_IMAGES_IN_CONTEXT` / `IMAGE_MAX_DIM` | `3` / `1600` | image context limits |
+
+## Claude Opus 5.5
+
+Claude Opus 5.5 rejects some requests that other models accept, and the harness as exported would have ended a task on several of them. A local test reproduced them through the evaluation proxy's path (LiteLLM 1.90, `vertex_ai/claude-opus-5-5`) against a stand-in that applies Opus 5.5's request rules, without calling a paid model. The fixes, made after the artifacts were exported:
+- **Signed thinking.** Opus 5.5 binds each thinking block to the exact history before it, so after image eviction, a context trim or compaction it rejects the request (HTTP 400). The harness now drops the thinking blocks of the turns after an edit, and retries without them if the API still rejects one.
+- **Images over 5 MB** are re-encoded as JPEG and scaled down if needed; if the API still rejects one, images leave the context and the call is retried.
+- **Tool schemas.** Claude needs MCP input schemas with a top-level `type: object` and no `anyOf`/`oneOf`/`allOf`. LiteLLM 1.90 enforces this by dropping such a schema's properties, so the harness now flattens these schemas itself and the tool keeps its arguments.
+- **Safety-filter refusals** (`finish_reason: content_filter`) are dropped and the phase continues, instead of ending with the refusal as its answer.
+- **Rate limits and overloads** are retried for up to about 20 minutes (was about 4), within each phase's time.
+
+The test suite is in [`tests/claude_opus55/`](tests/claude_opus55/README.md). It has 12 scenarios, including 429/529 storms, dropped streams, refusals, forced trims and compactions, oversized images and invalid MCP schemas. The harness as exported fails 10 of them; this version passes all 12.
 
 ## Known limitation
 

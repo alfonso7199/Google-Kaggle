@@ -102,6 +102,7 @@ MODEL_PRICES = {
     "gemma-4-26b": (0.15, 0.15, 0.6),
     "gpt-oss-120b": (0.09, 0.09, 0.36),
     "glm-5.2": (1.4, 1.4, 4.4),
+    "claude-opus-5-5": (4.0, 0.2, 20.0),
 }
 
 
@@ -121,7 +122,24 @@ TRIM_HEAD, TRIM_TAIL = 700, 300
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
-RETRY_WAITS = (5, 15, 30, 60, 120)
+# Rate limits (429) and overloads (529/503) on shared endpoints can last many
+# minutes; the time-left check in complete() still stops waiting before a
+# phase runs out of time.
+RETRY_WAITS = (5, 15, 30, 60, 120, 180, 240, 300, 300)
+# Claude (Opus 5.5 and later) binds each signed thinking block to the exact
+# conversation before it; replaying one after an earlier turn was edited is
+# rejected with HTTP 400 until the block is removed.
+THINKING_REJECTED = re.compile(
+    r"signature[^.]{0,80}thinking|thinking[^.]{0,80}signature"
+    r"|bound to a different conversation|prefix_mismatch",
+    re.I,
+)
+# Claude rejects images over 5 MB (or 8000 px); drop images and retry.
+IMAGE_TOO_LARGE = re.compile(
+    r"image exceeds|image dimensions exceed|image (is )?too large"
+    r"|exceeds? (the )?(maximum|max)[^.]{0,40}image",
+    re.I,
+)
 
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -302,6 +320,33 @@ def drop_thinking(
   return message
 
 
+def release_thinking(messages: list[dict[str, Any]], start: int = 0) -> int:
+  """Drops signed thinking blocks from assistant turns at index >= `start`.
+
+  Called whenever the harness edits an earlier turn (image eviction, context
+  trim, compaction): Claude signs each thinking block for the exact history
+  before it, so blocks after an edit are no longer valid and the API rejects
+  the request (HTTP 400) until they are removed. Turns before `start` keep
+  theirs. Gemini thought signatures (`extra_content`) are not touched.
+  Returns the number of blocks removed.
+  """
+  removed = 0
+  for m in messages[max(0, start):]:
+    if m.get("role") != "assistant":
+      continue
+    blocks = m.get("thinking_blocks")
+    if isinstance(blocks, list) and blocks:
+      removed += len(blocks)
+      m["thinking_blocks"] = []
+    fields = m.get("provider_specific_fields")
+    if isinstance(fields, dict) and fields.get("thinking_blocks"):
+      removed += len(fields["thinking_blocks"])
+      m["provider_specific_fields"] = {**fields, "thinking_blocks": []}
+    if m.pop("reasoning_content", None):
+      removed += 1
+  return removed
+
+
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Adds Claude prompt-cache breakpoints on system prompt and newest message."""
   if not CACHE_MARK or not messages:
@@ -363,6 +408,7 @@ def evict_old_images(
             "Call view_image or render_pdf_pages again if you need to re-examine it.]"
         ),
     }
+  release_thinking(messages, to_evict[0][0])
   return len(to_evict)
 
 
@@ -393,6 +439,7 @@ def trim_old_context(
     return 0
   boundary = tool_idx[-keep_recent] if keep_recent > 0 else len(messages)
   saved = 0
+  first: int | None = None
   for i in range(boundary):
     m = messages[i]
     if m.get("role") == "tool" and isinstance(m.get("content"), str):
@@ -400,6 +447,7 @@ def trim_old_context(
       if len(c) > TRIM_MAX_CHARS and "chars of this old" not in c:
         m["content"] = _elide(c, "tool output")
         saved += len(c) - len(m["content"])
+        first = i if first is None else first
     elif m.get("role") == "assistant":
       for call in m.get("tool_calls") or []:
         fn = call.get("function") or {}
@@ -421,6 +469,9 @@ def trim_old_context(
         )
         fn["arguments"] = json.dumps(stub)
         saved += len(args) - len(fn["arguments"])
+        first = i if first is None else first
+  if first is not None:
+    release_thinking(messages, first)
   return saved
 
 
@@ -445,7 +496,8 @@ def sanitize_wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
 def strip_all_images(messages: list[dict[str, Any]]) -> bool:
   """Fallback when a text-only endpoint rejects `image_url` blocks."""
   changed = False
-  for msg in messages:
+  first: int | None = None
+  for i, msg in enumerate(messages):
     content = msg.get("content")
     if isinstance(content, list):
       new_blocks = []
@@ -460,9 +512,12 @@ def strip_all_images(messages: list[dict[str, Any]]) -> bool:
               ),
           })
           changed = True
+          first = i if first is None else first
         else:
           new_blocks.append(b)
       msg["content"] = new_blocks
+  if first is not None:
+    release_thinking(messages, first)
   return changed
 
 
@@ -893,6 +948,17 @@ class LLMRunner:
       prompt_tokens: int,
       compact_cb: Any,
   ) -> tuple[bool, int]:
+    if THINKING_REJECTED.search(error) and release_thinking(messages, 0):
+      await self.session.log(
+          "endpoint rejected replayed thinking blocks; retrying without them"
+      )
+      return True, prompt_tokens
+    if IMAGE_TOO_LARGE.search(error) and evict_old_images(messages, 0):
+      await self.session.log(
+          "endpoint rejected an image as too large; images dropped from"
+          " context (view them again with crop_box or a smaller max_dim)"
+      )
+      return True, prompt_tokens
     if IMAGE_UNSUPPORTED.search(error) and self.images_supported:
       self.images_supported = False
       if strip_all_images(messages):

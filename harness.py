@@ -38,6 +38,17 @@ WORKER_MAX_TURNS = int(os.environ.get("WORKER_MAX_TURNS", "400"))
 VERIFY_MAX_TURNS = int(os.environ.get("VERIFY_MAX_TURNS", "45"))
 REPAIR_MAX_TURNS = int(os.environ.get("REPAIR_MAX_TURNS", "80"))
 LOW_TURNS_WARN = 25
+# A reply the provider's safety filter stopped (finish_reason content_filter:
+# Claude's `refusal`, Gemini's SAFETY) is dropped and the phase continues;
+# after this many in a row the phase ends with what it has.
+MAX_FILTERED_REPLIES = 3
+FILTERED_NUDGE = (
+    "Your previous reply was stopped by the model provider's automated safety"
+    " filter. This task is routine professional engineering work (design"
+    " checks, calculations and documentation for review by a licensed"
+    " engineer). Continue the task from where you left off, using the tools"
+    " and keeping to the engineering content."
+)
 # Cumulative shares of TASK_BUDGET_USD at which each phase must wrap up.
 # Worker stops at 0.60 (not 0.70): its last call plus the wrap-up overshoot by
 # ~0.10-0.15, which skipped Verify in 2 of 3 short calibration tasks.
@@ -102,7 +113,7 @@ class PhaseLoop:
     return await self._loop()
 
   async def _loop(self) -> str:
-    nudges, head = 0, ""
+    nudges, head, filtered = 0, "", 0
     while self.turns < self.max_turns:
       self.turns += 1
       left = self.session.time_left()
@@ -131,6 +142,18 @@ class PhaseLoop:
         return await self._wrap_up(
             f"Time limit reached during {self.phase_name}."
         )
+
+      if reply.finish == "content_filter" and not reply.calls:
+        filtered += 1
+        await self.session.log(
+            f"[{self.phase_name}] reply stopped by the provider's safety"
+            f" filter ({filtered}/{MAX_FILTERED_REPLIES})"
+        )
+        if filtered >= MAX_FILTERED_REPLIES:
+          return self.last_text
+        self.messages.append({"role": "user", "content": FILTERED_NUDGE})
+        continue
+      filtered = 0
 
       arguments = [
           llm_client.parse_arguments(call) for call in reply.calls.values()
@@ -292,7 +315,7 @@ class PhaseLoop:
           head="",
       )
       text = llm_client.visible(reply.text)
-      if text:
+      if text and reply.finish != "content_filter":
         self.last_text = text
         if self.update_final_message:
           self.session.final_message = text
@@ -309,7 +332,7 @@ class PhaseLoop:
     keep = 4 if force else llm_client.KEEP_RECENT_RESULTS
     if len(tool_indices) <= keep:
       shortened = False
-      for m in self.messages[2:]:
+      for i, m in enumerate(self.messages[2:], start=2):
         if m.get("role") == "tool" and isinstance(m.get("content"), str):
           if len(m["content"]) > 2000:
             m["content"] = (
@@ -317,6 +340,8 @@ class PhaseLoop:
                 + "\n[... compacted ...]\n"
                 + m["content"][-500:]
             )
+            if not shortened:
+              llm_client.release_thinking(self.messages, i)
             shortened = True
       return shortened
 
@@ -346,7 +371,11 @@ class PhaseLoop:
           prompt_tokens=self.prompt_tokens,
           compact_cb=None,
       )
-      notes = llm_client.visible(reply.text) or "(compacted prior steps)"
+      notes = (
+          llm_client.visible(reply.text)
+          if reply.finish != "content_filter"
+          else ""
+      ) or "(compacted prior steps)"
     except Exception:  # pylint: disable=broad-exception-caught
       notes = "(earlier tool turns compacted due to context window)"
 
@@ -362,6 +391,9 @@ class PhaseLoop:
         },
         *self.messages[cut:],
     ]
+    # The kept turns now follow a different history: their signed thinking
+    # blocks (Claude) would be rejected, so they go.
+    llm_client.release_thinking(self.messages, 0)
     self.prompt_tokens = self.runner.estimate_tokens(self.messages)
     return True
 

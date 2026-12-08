@@ -377,10 +377,40 @@ def _apply_crop_and_resize(
   return img, f"{orig_w}x{orig_h}->{img.size[0]}x{img.size[1]} ({crop_note})"
 
 
+# Claude rejects images over 5 MB and the request fails for every model call
+# that still carries one, so photo-like pages and scans (which PNG barely
+# compresses) are re-encoded as JPEG and, if still too big, scaled down.
+IMAGE_B64_LIMIT = 4_500_000
+
+
 def _encode_png_b64(img: Image.Image) -> str:
   buf = io.BytesIO()
   img.save(buf, format="PNG", optimize=True)
   return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _encode_image_b64(img: Image.Image) -> tuple[str, str]:
+  """Encodes `img` as PNG, or JPEG when the PNG would exceed IMAGE_B64_LIMIT.
+
+  Returns the base64 data and its media type.
+  """
+  b64 = _encode_png_b64(img)
+  if len(b64) <= IMAGE_B64_LIMIT:
+    return b64, "image/png"
+  rgb = img.convert("RGB")
+  quality = 85
+  while True:
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    w, h = rgb.size
+    if len(b64) <= IMAGE_B64_LIMIT or max(w, h) <= 512:
+      return b64, "image/jpeg"
+    rgb = rgb.resize(
+        (max(1, int(w * 0.8)), max(1, int(h * 0.8))),
+        Image.Resampling.LANCZOS,
+    )
+    quality = max(60, quality - 5)
 
 
 def _inline_py_command(script: str, args: list[str]) -> str:
@@ -402,9 +432,23 @@ def _tool_parameters(schema: Any) -> dict[str, Any]:
     if params.get("type") != "object":  # MCP inputSchema is always an object
       params = {"type": "object", "properties": {}}
     return params
-  return {
-      k: v for k, v in (schema or {}).items() if k != "$schema"
+  params = {
+      k: v for k, v in (schema if isinstance(schema, dict) else {}).items()
+      if k != "$schema"
   } or {"type": "object", "properties": {}}
+  # Claude takes full JSON Schema, except at the top level: the input schema
+  # must be `type: object` without anyOf/oneOf/allOf, or every request fails.
+  typ = params.get("type")
+  if any(k in params for k in ("anyOf", "oneOf", "allOf")) or (
+      typ is not None and typ != "object"
+      and not (isinstance(typ, list) and "object" in typ)
+  ):
+    params = sanitize_schema(params)
+    if params.get("type") != "object":
+      params = {"type": "object", "properties": {}}
+  else:
+    params["type"] = "object"
+  return params
 
 
 class MCPServer(taskbridge.MCPClient):
@@ -701,11 +745,11 @@ class ToolRegistry:
         args.get("crop_box"),
         int(args.get("max_dim") or DEFAULT_IMAGE_MAX_DIM),
     )
-    b64 = _encode_png_b64(processed)
+    b64, mime = _encode_image_b64(processed)
     label = f"{path} ({desc})"
     self.pending_images.append({
         "type": "image_url",
-        "image_url": {"url": f"data:image/png;base64,{b64}"},
+        "image_url": {"url": f"data:{mime};base64,{b64}"},
         "_label": label,
     })
     return (
@@ -742,11 +786,11 @@ class ToolRegistry:
         processed, desc = _apply_crop_and_resize(
             pil_img, args.get("crop_box"), DEFAULT_IMAGE_MAX_DIM
         )
-        b64 = _encode_png_b64(processed)
+        b64, mime = _encode_image_b64(processed)
         label = f"{path} p.{p}/{total_pages} @{dpi}dpi ({desc})"
         self.pending_images.append({
             "type": "image_url",
-            "image_url": {"url": f"data:image/png;base64,{b64}"},
+            "image_url": {"url": f"data:{mime};base64,{b64}"},
             "_label": label,
         })
         rendered_info.append(label)
