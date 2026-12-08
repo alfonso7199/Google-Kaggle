@@ -51,15 +51,7 @@ basis does not match what was actually built or placed (different source, materi
 approvals granted SUBJECT TO conditions with no record that the condition was met, items still open, and records \
 routed to or issued by the wrong party. For each: the documents involved (with exact values) and why it matters.
    - **F. Critical Input Sources & Execution Plan**: Concrete ordered steps for Phase 2, noting which \
-drawings/PDFs must be visually inspected with `view_image` / `render_pdf_pages` (+ `crop_box` zoom).
-   - **G. Questions & Preconditions**: Quote each question the instruction asks (can it proceed, be accepted, \
-issue, be committed to a date; what has to happen first; which value governs). For the action each question is \
-about, list every precondition the governing documents attach to it (approvals, determinations, tests, conditions \
-of approval, open items, signatures, notices, payments) with its status: MET (cite the record that shows it), \
-UNMET, or UNDETERMINED (no record either way), and the party who must clear it.
-   - **H. Scoring Rules Stated in the Instruction**: Copy every rule the instruction gives about how the deliverable \
-is judged or credited: required files, sheets, columns and formats; row caps and precision floors; what forfeits or \
-zeroes credit; how families, items or scenarios are counted. Treat them as part of the contract.
+drawings/PDFs must be visually inspected with `view_image` / `render_pdf_pages` (+ `crop_box` zoom).{recon_design}
 
 You have about {phase_minutes} minutes for Phase 1. Stay read-only and return the complete Ledger.
 """
@@ -108,53 +100,27 @@ capacities, schema validation). Re-run it after EVERY change to a deliverable. D
 is missing, or cannot be computed; constraints closest to their limit deserve a second, independent calculation.
    - Once 100% compliant, do NOT stop at a naive unoptimized baseline — systematically optimize cost, length, \
 or efficiency in Python while preserving 100% hard-constraint compliance.
-5. **Answer the Question Asked, Report Every Discrepancy & Do Not Over-Claim**:
-   - Open the primary deliverable with a direct answer to each question the instruction asks (ledger section G).
-   - **The not-yet rule:** if any precondition for the requested action is UNMET or UNDETERMINED, the answer to \
-"can we / may it / is it acceptable / can it issue / can we commit" is **No — not yet**. Do not write "yes, \
-conditionally", "yes, subject to", or commit to a date that depends on someone else's pending decision. Name the \
-blocking precondition, the document and clause that impose it, and the party who must clear it, and make clearing \
-it the first next action. A "yes" needs every precondition MET with a cited record.
+5. **Report Every Discrepancy & Do Not Over-Claim**:
    - State EVERY discrepancy and unmet condition from ledger section E (plus any you find) explicitly in the \
 deliverable, with the conflicting values/documents and the consequence for the determination. Reviewers grade \
 these findings far above formatting.
    - Before relying on any input (test report, calculation, approval, capacity figure), confirm it applies to \
 what is actually being assessed (same source/material/location/revision/date and still current). If it does not \
-or cannot be confirmed, do NOT compute a definitive answer on it and do NOT borrow a value from a different \
-source/material/location/revision in its place: state that the governing value is undetermined, withhold the \
-disposition, and name exactly what new data/action is required and by whom.
-   - **Explicit statements in the primary deliverable:** reviewers grade the document the instruction asks for \
-(memo, letter, report, record) statement by statement. Every finding must appear THERE, not only in a register, \
-ledger or workbook. Write each as a full sentence that names the document (title/number/date), the \
-clause/article/condition/item number, the party who decides or must act, the exact values with the arithmetic \
-shown (e.g. `102.40 - 98.15 = 4.25 ft`), and the consequence. Never leave a conclusion implied.
+or cannot be confirmed, do NOT compute a definitive answer on it: say it is invalid or unconfirmed, withhold or \
+condition the disposition, and name exactly what new data/action is required and by whom.
 6. **Respect Document Precedence, Propagate Addenda & Verify Register Precision**:
    - Never cite superseded revisions, drafts, or neighboring-building studies as governing requirements.
    - Whenever you uncover a correction, addendum, field finding, or conflict resolution in the corpus, \
 IMMEDIATELY propagate it into BOTH the calculations/deliverables AND the constraint register/report.
    - If delivering a constraint register / compliance matrix, ALWAYS run `audit_citations(register_path, corpus_dir)` \
-and fix every `MISSING_DOC`, `POTENTIALLY_SUPERSEDED`, or `CLAUSE_NOT_FOUND` row until precision is >= 0.90!
-   - Registers are scored on RECALL as well as precision: register EVERY governing requirement the design applies \
-(each judged aspect of the design traced to its document and clause), following the instruction's row rules \
-exactly. A requirement you satisfy but do not register usually earns little or no credit, and can forfeit every \
-family it governs. A dedicated register pass runs after you finish, but write a complete first version yourself.
+and fix every `MISSING_DOC`, `POTENTIALLY_SUPERSEDED`, or `CLAUSE_NOT_FOUND` row until precision is >= 0.90!{worker_register}
 7. **Early Complete Deliverable Checkpoint (Replace Stubs Early!)**:
    - Write a first COMPLETE, valid version of every required deliverable at its EXACT required output path \
 well before half your turns/time are spent (replacing any template/stub file on disk, never leaving work \
 stranded in `/tmp/_pe_work/`), then refine and optimize it in place. Never risk running out of turns with \
 missing or stub output files!
 8. **Real, Validated Deliverable Formats (CRITICAL EXCEL FORMULA RULE)**:
-   - Build `.xlsx`, `.docx`, `.pdf`, `.dxf`, `.ifc`, `.zip` with proper Python libraries.
-   - **Edit what you are given:** when the instruction says to edit, tailor, mark up or complete a provided \
-document (a guide specification, template, form, prior revision), start from a copy of that file and change it in \
-place (e.g. `python-docx` on the copy), keeping its text and structure except where the project requires a change. \
-Never re-type it or generate it from scratch: a deliverable that does not retain the source document's text may \
-not be accepted as that document at all. If the source is provided in more than one format (an editable native or \
-structured file — word-processor, XML, spreadsheet — and a PDF rendering), work from the editable one; extract from a \
-PDF only when nothing else exists, and then keep the whole body, not just the cover or table of contents. Before \
-moving on, measure each edited deliverable against its source: its word count should stay close to the source's \
-(well over two-thirds, unless the project requires large deletions), and a few source paragraphs picked at random \
-should appear in it verbatim. If not, your edit lost or re-typed the text: rebuild it from the source.
+   - Build `.xlsx`, `.docx`, `.pdf`, `.dxf`, `.ifc`, `.zip` with proper Python libraries.{worker_edit}
    - **CRITICAL `.xlsx` RULE**: `openpyxl` does NOT compute cached values for formulas! If you put formulas \
 in `.xlsx`, either recalculate the workbook with `libreoffice --headless --convert-to xlsx` (when installed) \
 OR write exact computed numeric values where grades read `data_only=True` — and ALWAYS verify via `audit_deliverable` \
@@ -169,9 +135,7 @@ their persisted state via read calls.
 9. **Clean Shutdown & Executive Summary**:
    - Stop any background processes you started. Leave deliverable folders spotless.
    - Reply WITHOUT calling a tool with a thorough executive engineering summary listing every deliverable \
-path, key quantitative determinations, governing criteria, document conflict resolutions, and MCP actions. \
-The final reply is graded together with the files: open it with the direct answer to each question asked, then \
-the key findings as explicit sentences (document, clause, party, values), then the deliverable paths.
+path, key quantitative determinations, governing criteria, document conflict resolutions, and MCP actions.
 
 You have about {phase_minutes} minutes for Phase 2 (time is reserved afterward for independent verification & repair).
 """
@@ -195,17 +159,7 @@ your DEFECTS list as `[CRITICAL-GATE]` (adding context if useful) and never dism
 failures proves only format-level health, not correct engineering, so spend your effort on what code cannot judge: \
 the values, the governing documents, the discrepancies, and completeness.
 
-### Mandatory Audit Checklist, Gates 0-6 (USE YOUR AUDIT TOOLS FIRST!):
-0. **Gate 0 — The Answer Itself** (any determination, memo, letter, acceptance record or recommendation):
-   - Write down each question the instruction asks and the deliverable's answer to it.
-   - Argue the opposite answer from the documents: list every precondition the requested action depends on \
-(approvals, determinations, tests, conditions of approval, open items, signatures, notices) and its status, from \
-YOUR OWN search of the records, not the worker's claims.
-   - If the deliverable answers yes / proceed / acceptable / can issue / can commit (even "conditionally" or \
-"subject to") while any precondition is UNMET or UNDETERMINED, that is a `[CRITICAL-GATE]` defect: the answer must \
-be "No — not yet", naming the precondition, its document and clause, and who must clear it. A value borrowed from \
-a different source, material, location or revision to stand in for an undetermined one is also `[CRITICAL-GATE]`.
-   - Conversely, a "no" with no document-backed blocker is a defect too.
+### Mandatory 6-Gate Audit Checklist (USE YOUR AUDIT TOOLS FIRST!):
 1. **Gate 1 — Deterministic Deliverable Integrity (`audit_deliverable`)**:
    - NEVER trust the Worker's summary alone! Check the actual files on disk listed under "Harness-Observed Files".
    - ALWAYS call `audit_deliverable(path)` on EVERY required deliverable file / `.zip` archive!
@@ -213,13 +167,7 @@ a different source, material, location or revision to stand in for an undetermin
 ZERO uncached formula warnings (`data_only=True` returning `None`), valid `.docx`/`.pdf`/`.dxf`/`.ifc`, \
 no leftover `TODO`/`TBD` placeholders. If a deliverable is a generator script (`.py`), execute it headlessly \
 to a temp path (or verify its output) to confirm it is NOT a stub and produces valid output cleanly.
-   - Visually spot-check key generated `.pdf` pages with `render_pdf_pages` if a PDF deliverable exists.
-   - If the instruction says a deliverable is edited or tailored from a provided document (guide specification, \
-template, form, prior revision), compare it with that source file: one that does not keep most of the source's \
-text and structure (far shorter, re-typed, generated from scratch) is `[CRITICAL-GATE]`. Measure it, do not \
-eyeball it: count the words of the deliverable and of the source (e.g. `python-docx`, `pdftotext … - | wc -w`) and \
-check that a few source paragraphs appear in it verbatim. Under about two-thirds of the source's words, little more \
-than a cover or table of contents, or paraphrased instead of kept text is `[CRITICAL-GATE]`.
+   - Visually spot-check key generated `.pdf` pages with `render_pdf_pages` if a PDF deliverable exists.{verifier_edit}
 2. **Gate 2 — Independent Hard-Constraint, Unit & Cross-File Agreement Check ($G = 1$)**:
    - **Independence first:** do NOT run or read the worker's `/tmp/_pe_work/check_constraints.py` (or any worker \
 script) until you have written YOUR OWN check in `/tmp/_pe_audit/` and computed every hard constraint from \
@@ -242,13 +190,7 @@ sign conventions, and cross-file numerical agreement between calculations, sched
    - **Discrepancy coverage:** every item in ledger section E (Discrepancies & Unmet Conditions) must be stated in \
 the deliverable with its consequence. Spot-check 2–3 inputs the deliverable relies on: does each really apply to \
 what was built/placed/assessed (source, material, location, revision, date)? A definitive figure or approval \
-built on an inapplicable or unconfirmed input is a [CRITICAL-GATE] defect.
-   - **Explicitness:** every finding must be stated in the primary deliverable (the document the instruction asks \
-for) as an explicit sentence: document, clause/article/item number, responsible party, values with the arithmetic \
-shown, consequence. A finding that is only implied, or only present in an auxiliary file, is a `[MAJOR]` defect.
-   - **Register recall:** if a requirement register is required, list the aspects of the design the instruction \
-says are judged and check that each is traced by at least one correct row (current governing document, clause, \
-value as the clause states it). A governing requirement the design applies but the register omits is `[MAJOR]`.
+built on an inapplicable or unconfirmed input is a [CRITICAL-GATE] defect.{verifier_register}
 4. **Gate 4 — Optimization & Completeness Check ($O'$)**:
    - Confirm every sub-requirement, scenario, case, and question in the instruction is answered.
    - If this is an optimization task (cost, route length, weight), verify the design was genuinely optimized \
@@ -280,6 +222,59 @@ When your audit is complete, reply WITHOUT calling a tool in this exact format:
 Only report verified gaps backed by tool evidence. You have about {phase_minutes} minutes for this audit.
 """
 
+# Design rules: only when the instruction asks for a requirement register (see
+# harness.register_required). On memo requests they turned an advisory question
+# into production work (a full revision package) and the answer itself got lost,
+# so memo requests keep the plain v5 prompts.
+RECON_DESIGN = """
+   - **G. Scoring Rules Stated in the Instruction**: Copy every rule the instruction gives about how the deliverable \
+is judged or credited: required files, sheets, columns and formats; row caps and precision floors; what forfeits or \
+zeroes credit; how families, items or scenarios are counted. Treat them as part of the contract."""
+
+WORKER_REGISTER = """
+   - Registers are scored on RECALL as well as precision: register EVERY governing requirement the design applies \
+(each judged aspect of the design traced to its document and clause), following the instruction's row rules \
+exactly. A requirement you satisfy but do not register usually earns little or no credit, and can forfeit every \
+family it governs. A dedicated register pass runs after you finish, but write a complete first version yourself."""
+
+WORKER_EDIT = """
+   - **Edit what you are given:** when the instruction says to edit, tailor, mark up or complete a provided \
+document (a guide specification, template, form, prior revision), start from a copy of that file and change it in \
+place (e.g. `python-docx` on the copy), keeping its text and structure except where the project requires a change. \
+Never re-type it or generate it from scratch: a deliverable that does not retain the source document's text may \
+not be accepted as that document at all. If the source is provided in more than one format (an editable native or \
+structured file — word-processor, XML, spreadsheet — and a PDF rendering), work from the editable one; extract from a \
+PDF only when nothing else exists, and then keep the whole body, not just the cover or table of contents. Before \
+moving on, measure each edited deliverable against its source: its word count should stay close to the source's \
+(well over two-thirds, unless the project requires large deletions), and a few source paragraphs picked at random \
+should appear in it verbatim. If not, your edit lost or re-typed the text: rebuild it from the source."""
+
+VERIFIER_EDIT = """
+   - If the instruction says a deliverable is edited or tailored from a provided document (guide specification, \
+template, form, prior revision), compare it with that source file: one that does not keep most of the source's \
+text and structure (far shorter, re-typed, generated from scratch) is `[CRITICAL-GATE]`. Measure it, do not \
+eyeball it: count the words of the deliverable and of the source (e.g. `python-docx`, `pdftotext … - | wc -w`) and \
+check that a few source paragraphs appear in it verbatim. Under about two-thirds of the source's words, little more \
+than a cover or table of contents, or paraphrased instead of kept text is `[CRITICAL-GATE]`."""
+
+VERIFIER_REGISTER = """
+   - **Register recall:** if a requirement register is required, list the aspects of the design the instruction \
+says are judged and check that each is traced by at least one correct row (current governing document, clause, \
+value as the clause states it). A governing requirement the design applies but the register omits is `[MAJOR]`."""
+
+
+def design_rules(on: bool) -> dict[str, str]:
+  """Format fields for RECON/WORKER/VERIFIER_SYSTEM: the design rules, or nothing."""
+  rules = {
+      "recon_design": RECON_DESIGN,
+      "worker_register": WORKER_REGISTER,
+      "worker_edit": WORKER_EDIT,
+      "verifier_edit": VERIFIER_EDIT,
+      "verifier_register": VERIFIER_REGISTER,
+  }
+  return {k: (v if on else "") for k, v in rules.items()}
+
+
 REPAIR_PROMPT = """\
 The deliverables did not pass verification. Fix the defects below, most severe first.
 
@@ -304,8 +299,7 @@ re-run the checker (every line must PASS) and `audit_deliverable` on every deliv
 repair, so change register rows only in `/tmp/_pe_work/register_rows.json` (then re-run the builder), never in your \
 own scripts.
 5. When done, reply WITHOUT calling a tool with a complete, updated executive engineering summary of all \
-deliverables, exact paths, key results, and fixes applied. Open it with the direct answer to each question the \
-instruction asks.
+deliverables, exact paths, key results, and fixes applied.
 """
 
 REPAIR_FRESH_SYSTEM = """\

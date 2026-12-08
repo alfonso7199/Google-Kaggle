@@ -898,6 +898,11 @@ async def solve(session: taskbridge.Session) -> str:
 
   budget = total_left if total_left is not None else 21600.0
   finish_margin = min(FINISH_MARGIN_SEC, budget * 0.05)
+  # v7h: the register/edit-source rules only for instructions that ask for a
+  # requirement register; memo requests get the v5 prompts.
+  design = register_required(session.instruction)
+  design_fields = prompts.design_rules(design)
+  await session.log(f"Design rules: {'on' if design else 'off'}")
 
   # --- Phase 1: Reconnaissance & Contract Extraction ---
   ledger = ""
@@ -917,6 +922,7 @@ async def solve(session: taskbridge.Session) -> str:
             workdir=session.workdir,
             mcp_section=mcp_section,
             phase_minutes=max(1, int(recon_budget // 60)),
+            **design_fields,
         ),
         read_only=True,
         reserve_sec=recon_reserve,
@@ -992,6 +998,7 @@ async def solve(session: taskbridge.Session) -> str:
           workdir=session.workdir,
           mcp_section=mcp_section,
           phase_minutes=exec_minutes,
+          **design_fields,
       ),
       read_only=False,
       reserve_sec=worker_reserve,
@@ -1111,6 +1118,7 @@ async def solve(session: taskbridge.Session) -> str:
             workdir=session.workdir,
             mcp_section=mcp_section,
             phase_minutes=max(1, int(verify_window // 60)),
+            **design_fields,
         ),
         read_only=True,
         reserve_sec=verify_reserve_now,
